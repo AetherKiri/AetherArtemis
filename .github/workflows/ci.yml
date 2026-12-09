@@ -21,8 +21,8 @@ env:
 
 jobs:
   runtime-tests:
-    name: Artemis Runtime Tests (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: Artemis Runtime Tests (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       VCPKG_FORCE_SYSTEM_BINARIES: 1
