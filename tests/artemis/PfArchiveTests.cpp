@@ -947,6 +947,58 @@ TEST_CASE("Artemis uses native saveg and system variable sidecars") {
           "all-cg");
 }
 
+TEST_CASE("Artemis imports an external native global fixture") {
+  const char* fixture_path = std::getenv("AETHER_ARTEMIS_TEST_SAVEG");
+  if (fixture_path == nullptr || fixture_path[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_SAVEG to run this fixture test");
+  }
+
+  std::ifstream input(fixture_path, std::ios::binary);
+  REQUIRE(input.good());
+  const std::vector<uint8_t> bytes{
+      std::istreambuf_iterator<char>(input),
+      std::istreambuf_iterator<char>()};
+  REQUIRE(bytes.size() > 12u);
+  REQUIRE(std::string(bytes.begin(), bytes.begin() + 4u) == "BOWG");
+
+  ArtemisStateSnapshot decoded;
+  std::string error;
+  const bool decoded_ok =
+      ArtemisStateCodec::Decode(bytes.data(), bytes.size(), &decoded, &error);
+  INFO(error);
+  REQUIRE(decoded_ok);
+  REQUIRE_FALSE(decoded.persistent_variables.empty());
+  for (const auto& item : decoded.persistent_variables) {
+    INFO(item.first);
+    REQUIRE(item.first.rfind("g.", 0) == 0);
+  }
+
+  const auto script =
+      decoded.persistent_variables.find("g.script");
+  if (script != decoded.persistent_variables.end()) {
+    TestLuaHost host;
+    LuaRuntime lua(&host);
+    LuaError lua_error;
+    REQUIRE(lua.Execute(
+        "inspect_external_saveg",
+        "function inspectExternalSaveg(e, p)\n"
+        "  local value = pluto.unpersist({}, p.bytes)\n"
+        "  if type(value) ~= 'table' then return '<not-table>' end\n"
+        "  return tostring(value.extraopen) .. '|' .. "
+        "tostring(value.clear) .. '|' .. tostring(value.vari and "
+        "value.vari.mainclear)\n"
+        "end\n",
+        &lua_error));
+    Value result;
+    const bool called =
+        lua.Call("inspectExternalSaveg",
+                 {{"bytes", script->second}}, &result, &lua_error);
+    INFO(lua_error.message);
+    REQUIRE(called);
+    INFO(result.ToString());
+    REQUIRE(result.ToString() != "<not-table>");
+  }
+}
 
 TEST_CASE("Artemis publishes the final state of a native script batch") {
   const auto unique =
@@ -2231,6 +2283,40 @@ TEST_CASE("Artemis promoted E-mote layer satisfies next-stage lookup") {
   REQUIRE(error == "next E-mote layer was not found: missing");
 }
 
+TEST_CASE("Artemis validates the Fuyukiss model header before caching it") {
+  const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
+  TemporaryGame game{std::filesystem::temp_directory_path() /
+                     ("aether-artemis-v4-header-" + std::to_string(unique))};
+  WriteTextFile(game.path / "system/first.iet", "[stop]");
+  // Synthetic directory and payload. No SDK or game assets are needed.
+  std::vector<uint8_t> model{'P', 'S', 'B', 0, 4, 0, 1, 0};
+  for (uint32_t word : {0xe788f6a9u, 0x207aa2c0u, 0xae3bfa91u, 0x854b7bb5u,
+                        0x25d729f4u, 0xd04f22dau, 0xa1d3a774u, 0x7f99fc13u,
+                        0xa1bbd206u, 0x4a6d25c4u, 0x76bba1d7u, 0xc67343beu})
+    AppendLe32(&model, word);
+  model.resize(80, 0x55);
+  bool valid = true;
+  SECTION("complete header") {}
+  SECTION("damaged checksum") { model[40] ^= 1; valid = false; }
+  SECTION("truncated payload") { model.resize(76); valid = false; }
+  WriteBinaryFile(game.path / "model.psb", model);
+  ArtemisRuntime runtime;
+  std::vector<std::string> files;
+  REQUIRE(ArtemisRuntimeTestAccessor::CacheModel(&runtime, game.path, &files));
+  REQUIRE(files.size() == 1);
+  std::ifstream input(std::filesystem::u8path(files.front()), std::ios::binary);
+  std::vector<uint8_t> cached(model.size());
+  REQUIRE(input.read(reinterpret_cast<char*>(cached.data()), cached.size()).good());
+  if (valid) {
+    REQUIRE(cached[6] == 0);
+    REQUIRE(cached[8] == 56);
+    REQUIRE(cached[12] == 56);
+    REQUIRE(cached[32] == 76);
+    REQUIRE(std::equal(model.begin() + 56, model.end(), cached.begin() + 56));
+  } else {
+    REQUIRE(cached == model);
+  }
+}
 
 TEST_CASE("Artemis stale E-mote lookup never returns a detached player") {
   ArtemisRuntime runtime;
@@ -2525,6 +2611,7 @@ TEST_CASE("Artemis wait se keeps input one as an interruptible click wait") {
 }
 
 #if !defined(_WIN32)
+
 TEST_CASE("Artemis HTTP performs an asynchronous native-style GET") {
   const int server = socket(AF_INET, SOCK_STREAM, 0);
   REQUIRE(server >= 0);
@@ -5892,6 +5979,98 @@ TEST_CASE("Artemis at-mark does not inherit an interrupted click-wait timer") {
   REQUIRE(engine.variables().Get("g.past_atmark").ToNumber() == 0);
 }
 
+TEST_CASE("Artemis scene visibility tweens leave nested menu buttons interactive") {
+  const char* font = std::getenv("AETHER_ARTEMIS_TEST_FONT");
+  if (font == nullptr || font[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_FONT to a TrueType or OpenType font");
+  }
+  TemporaryGame game{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-scene-visibility-menu-" +
+       std::to_string(std::chrono::steady_clock::now()
+                          .time_since_epoch()
+                          .count()))};
+  std::filesystem::create_directories(game.path / "font");
+  std::filesystem::copy_file(font, game.path / "font/test.ttf");
+  WriteTextFile(game.path / "system.ini", R"INI(
+    [WINDOWS]
+    WIDTH=320
+    HEIGHT=240
+    BOOT=system/first.iet
+  )INI");
+  WriteTextFile(game.path / "system/first.iet", R"IET(
+    [lua]
+    function openMenu(e)
+      e:tag{"return"}
+      e:tag{"call", file="system/menu.iet", label="entry"}
+    end
+    function hideMenuText(e)
+      e:tag{"sceout"}
+      e:tag{"sceout"}
+      e:tag{"call", file="system/transition.iet"}
+    end
+    [/lua]
+    [chgmsg id="98.adv" layered="1"]
+    [font face="font/test.ttf" size="24" width="300" height="100"]
+    [print data="Dialogue"]
+    [scetween mode="init" type="hide"]
+    [scetween mode="add" type="hide" param="alpha" diff="-255" time="100"]
+    [scetween mode="init" type="show"]
+    [scetween mode="add" type="show" param="alpha" diff="-255" time="100"]
+    [lyc id="button" color="ffffffff" width="100" height="100"]
+    [lyevent id="button" type="click" mode="init"
+      handler="calllua" function="openMenu"]
+    [stop]
+    [var name="g.past_stop" data="1"]
+  )IET");
+  WriteTextFile(game.path / "system/menu.iet", R"IET(
+    *entry
+    [calllua function="hideMenuText"]
+    [lyevent id="button" type="click" mode="init"
+      file="system/menu.iet" label="save" call="1"]
+    [stop]
+    *save
+    [var name="g.save_opened" data="$g.save_opened + 1"]
+    [scein]
+    [var name="g.after_show" data="1"]
+    [return]
+  )IET");
+  WriteTextFile(game.path / "system/transition.iet", R"IET(
+    [flip]
+    [lyprop id="button" alpha="254"]
+    [trans type="1" time="20" input="0"]
+    [return]
+  )IET");
+
+  ArtemisRuntime runtime;
+  REQUIRE(runtime.Open(game.path));
+  INFO(runtime.last_error());
+  REQUIRE(runtime.script_state() == ScriptRunState::kStopped);
+  const auto click = [&] {
+    RuntimeInput input;
+    input.x = 20;
+    input.y = 20;
+    input.type = RuntimeInputType::kPointerDown;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(1));
+    input.type = RuntimeInputType::kPointerUp;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(1));
+  };
+  click();
+  REQUIRE(runtime.Tick(150));
+  REQUIRE(runtime.script_state() == ScriptRunState::kStopped);
+  click();
+  REQUIRE(runtime.debug_variable("g.save_opened") == "1");
+  REQUIRE(runtime.debug_variable("g.after_show") == "1");
+  REQUIRE(runtime.script_state() == ScriptRunState::kStopped);
+  REQUIRE(runtime.Tick(150));
+  REQUIRE(runtime.script_state() == ScriptRunState::kStopped);
+  click();
+  REQUIRE(runtime.debug_variable("g.save_opened") == "2");
+  REQUIRE(runtime.debug_variable("g.past_stop") == "0");
+  REQUIRE(runtime.last_error().empty());
+}
 
 TEST_CASE("Artemis queues layer events during external waits in native order") {
   const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -7755,6 +7934,75 @@ TEST_CASE("Artemis lydel preserves named text layer formatting") {
   REQUIRE(variables.Get("q.layer.height").ToNumber() == 500);
 }
 
+TEST_CASE("Artemis existing text keeps its font origin after a style change") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_ROOT_PFS to run this fixture test");
+  }
+
+  ArtemisVfs vfs;
+  PfError storage_error;
+  REQUIRE(vfs.Mount(std::filesystem::path(target).parent_path(), {},
+                    &storage_error));
+  ArtemisTextRenderer renderer(&vfs);
+  VariableStore variables;
+  std::string changed;
+  std::string error;
+
+  RuntimeTag defaults;
+  defaults.name = "fontdefault";
+  defaults.attributes["face"] =
+      Value("_data/font/NotoSerifSC-Regular.otf");
+  defaults.attributes["left"] = Value(int64_t{400});
+  defaults.attributes["top"] = Value(int64_t{810});
+  defaults.attributes["width"] = Value(int64_t{1600});
+  defaults.attributes["height"] = Value(int64_t{255});
+  defaults.attributes["size"] = Value(int64_t{70});
+  defaults.attributes["entirexscale"] = Value(int64_t{66});
+  defaults.attributes["entireyscale"] = Value(int64_t{66});
+  defaults.attributes["anchorcenter"] = Value(int64_t{0});
+  REQUIRE(renderer.Execute(defaults, &variables, &changed, &error));
+
+  RuntimeTag change;
+  change.name = "chgmsg";
+  change.attributes["id"] = Value("adv");
+  REQUIRE(renderer.Execute(change, &variables, &changed, &error));
+  RuntimeTag initialize;
+  initialize.name = "fontinit";
+  REQUIRE(renderer.Execute(initialize, &variables, &changed, &error));
+  RuntimeTag print;
+  print.name = "print";
+  print.attributes["data"] = Value("正文");
+  REQUIRE(renderer.Execute(print, &variables, &changed, &error));
+
+  const auto opaque_bounds = [&]() {
+    const auto* surface = renderer.FindSurface("adv");
+    REQUIRE(surface != nullptr);
+    REQUIRE(surface->image != nullptr);
+    int minimum_y = std::numeric_limits<int>::max();
+    for (uint32_t y = 0; y < surface->image->height; ++y) {
+      for (uint32_t x = 0; x < surface->image->width; ++x) {
+        const size_t offset =
+            (static_cast<size_t>(y) * surface->image->width + x) * 4u;
+        if (surface->image->pixels[offset + 3u] != 0u) {
+          minimum_y =
+              std::min(minimum_y,
+                       static_cast<int>(surface->top) + static_cast<int>(y));
+        }
+      }
+    }
+    return minimum_y;
+  };
+  const int before = opaque_bounds();
+  REQUIRE(before != std::numeric_limits<int>::max());
+
+  RuntimeTag restyle;
+  restyle.name = "font";
+  restyle.attributes["stack"] = Value(int64_t{0});
+  restyle.attributes["top"] = Value(int64_t{900});
+  REQUIRE(renderer.Execute(restyle, &variables, &changed, &error));
+  REQUIRE(opaque_bounds() == before);
+}
 
 TEST_CASE("Artemis renderer rejects unimplemented commands") {
   ArtemisRenderer renderer(nullptr);
@@ -8147,6 +8395,102 @@ TEST_CASE("Artemis wait glyph stays hidden during interruptible timed waits") {
   REQUIRE(glyph_alpha() == 255u);
 }
 
+TEST_CASE("Artemis homing glyph attaches to the dialogue block and wraps") {
+  const char* font = std::getenv("AETHER_ARTEMIS_TEST_FONT");
+  if (font == nullptr || font[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_FONT to a TrueType or OpenType font");
+  }
+  TemporaryGame game{std::filesystem::temp_directory_path() /
+      ("aether-artemis-wait-icon-" + std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()))};
+  WriteTextFile(game.path / "system/first.iet", "[stop]\n");
+  std::filesystem::copy_file(font, game.path / "test.ttf");
+  ArtemisVfs vfs;
+  PfError storage_error;
+  REQUIRE(vfs.Mount(game.path, {}, &storage_error));
+  ArtemisRenderer renderer(&vfs);
+  renderer.Resize(800, 600);
+  VariableStore variables;
+  std::string error;
+  const auto tag = [&](const std::string& name,
+                       std::initializer_list<std::pair<const std::string, Value>> attributes) {
+    RuntimeTag command;
+    command.name = name;
+    command.attributes = attributes;
+    const bool executed = renderer.Execute(command, &variables, &error);
+    INFO(name << ": " << error);
+    REQUIRE(executed);
+  };
+  tag("lyprop", {{"id", Value("pool")}, {"left", Value(int64_t{600})},
+                 {"top", Value(int64_t{400})}});
+  tag("lyc", {{"id", Value("pool.wait.icon")}, {"color", Value("ffff0000")},
+              {"width", Value(int64_t{4})}, {"height", Value(int64_t{4})}});
+  tag("chgmsg", {{"id", Value("scene.text")}, {"layered", Value(int64_t{1})}});
+  tag("font", {{"face", Value("test.ttf")},
+               {"left", Value(int64_t{100})}, {"top", Value(int64_t{120})},
+               {"width", Value(int64_t{200})}, {"height", Value(int64_t{200})},
+               {"size", Value(int64_t{20})}, {"rubysize", Value(int64_t{0})},
+               {"shadow", Value(int64_t{0})}, {"outline", Value(int64_t{0})},
+               {"hung", Value(int64_t{0})}});
+  tag("print", {{"data", Value("AB")}});
+  tag("var", {{"system", Value("get_message_layer_line_width")},
+              {"name", Value("g.width")}});
+  const double text_width = variables.Get("g.width").ToNumber();
+  REQUIRE(text_width > 0);
+  tag("glyph", {{"layer", Value("pool.wait")}, {"homing", Value(int64_t{1})},
+                {"left", Value(int64_t{2})}, {"top", Value(int64_t{3})}});
+  renderer.SetInputWaiting(true);
+  double left = 0, top = 0, width = 0, height = 0;
+  REQUIRE(renderer.GetLayerBounds("pool.wait.icon", &left, &top, &width, &height));
+  REQUIRE(left == Catch::Approx(102 + text_width).margin(1));
+  REQUIRE(top == Catch::Approx(123));
+  renderer.Update(0);
+  const size_t pixel = (static_cast<size_t>(top + 1) * 800u +
+                        static_cast<size_t>(left + 1)) * 4u;
+  REQUIRE(renderer.frame()[pixel] == 255);
+  REQUIRE(renderer.frame()[pixel + 1] == 0);
+
+  // Reparenting must inherit the message's transform, not the old pool's.
+  tag("lyprop", {{"id", Value("scene")}, {"left", Value(int64_t{10})},
+                 {"top", Value(int64_t{20})}, {"xscale", Value(int64_t{200})},
+                 {"yscale", Value(int64_t{200})}});
+  REQUIRE(renderer.GetLayerBounds("pool.wait.icon", &left, &top, &width, &height));
+  REQUIRE(left == Catch::Approx(10 + 2 * (102 + text_width)).margin(2));
+  REQUIRE(top == Catch::Approx(266));
+  REQUIRE(width == Catch::Approx(8));
+  tag("lyprop", {{"id", Value("scene")}, {"visible", Value(int64_t{0})}});
+  REQUIRE_FALSE(renderer.IsLayerVisible("pool.wait.icon"));
+  tag("lyprop", {{"id", Value("scene")}, {"visible", Value(int64_t{1})}});
+  renderer.SetInputWaiting(false);
+  REQUIRE_FALSE(renderer.IsLayerVisible("pool.wait.icon"));
+
+  // No room for the icon: native SetWaitIcon uses the beginning of the next
+  // line, without altering or reprinting the dialogue.
+  tag("font", {{"width", Value(text_width + 1)}});
+  renderer.SetInputWaiting(true);
+  REQUIRE(renderer.GetLayerBounds("pool.wait.icon", &left, &top, &width, &height));
+  REQUIRE(left == Catch::Approx(214));
+  REQUIRE(top == Catch::Approx(306));
+
+  renderer.SetInputWaiting(false);
+  tag("rp", {});
+  tag("font", {{"width", Value(int64_t{200})}});
+  tag("print", {{"data", Value("AB\nA")}});
+  tag("var", {{"system", Value("get_message_layer_line_width")},
+              {"name", Value("g.width")}});
+  renderer.SetInputWaiting(true);
+  REQUIRE(renderer.GetLayerBounds("pool.wait.icon", &left, &top, &width, &height));
+  REQUIRE(left == Catch::Approx(214 + 2 * variables.Get("g.width").ToNumber()).margin(2));
+  REQUIRE(top == Catch::Approx(306));
+
+  // Non-homing icons retain authored stage coordinates.
+  renderer.SetInputWaiting(false);
+  tag("glyph", {{"layer", Value("pool.wait")}, {"homing", Value(int64_t{0})}});
+  renderer.SetInputWaiting(true);
+  REQUIRE(renderer.GetLayerBounds("pool.wait.icon", &left, &top, &width, &height));
+  REQUIRE(left == Catch::Approx(602));
+  REQUIRE(top == Catch::Approx(403));
+}
 
 TEST_CASE("Artemis layer events use transformed bounds for transparent buttons") {
   ArtemisRenderer renderer(nullptr);
@@ -9429,6 +9773,117 @@ TEST_CASE("Artemis restores native font cache atlas and index bundles") {
   REQUIRE(error == "invalid Artemis font-cache surface");
 }
 
+TEST_CASE("Artemis cached glyph cells share a baseline and retain their advance") {
+  std::filesystem::path font;
+  if (const char* configured = std::getenv("AETHER_ARTEMIS_TEST_FONT"))
+    font = configured;
+  for (const char* candidate : {
+           "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+           "/System/Library/Fonts/Supplemental/Arial.ttf",
+           "C:/Windows/Fonts/arial.ttf"}) {
+    if (font.empty() && std::filesystem::is_regular_file(candidate))
+      font = candidate;
+  }
+  if (font.empty()) SKIP("Set AETHER_ARTEMIS_TEST_FONT to a scalable font");
+  TemporaryGame game{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-cache-baseline-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+  WriteTextFile(game.path / "system/first.iet", "[exit]\n");
+  std::filesystem::create_directories(game.path / "font");
+  std::filesystem::copy_file(font, game.path / "font/test.ttf");
+
+  // Full native cells deliberately share identical ink. Their placement must
+  // not inherit F, punctuation, descender or space bearings from the live font.
+  ArtemisRenderer atlas_source(nullptr);
+  atlas_source.Resize(11, 42);
+  RuntimeTag solid;
+  solid.name = "lyc";
+  solid.attributes = {{"id", Value("0")}, {"color", Value("ff00ff00")},
+                      {"width", Value(int64_t{11})}, {"height", Value(int64_t{42})}};
+  std::string error;
+  REQUIRE(atlas_source.Execute(solid, nullptr, &error));
+  std::vector<uint8_t> png;
+  REQUIRE(atlas_source.EncodeFramePng(11, 42, &png, &error));
+  WriteBinaryFile(game.path / "cache/font0.png", png);
+  const std::string chars = "F.g ";
+  const std::string face = "font/test.ttf";
+  std::vector<uint8_t> index;
+  AppendLe32(&index, static_cast<uint32_t>(chars.size()));
+  for (const unsigned char ch : chars) {
+    AppendLe32(&index, static_cast<uint32_t>(face.size()));
+    index.insert(index.end(), face.begin(), face.end());
+    for (uint32_t property : {40u, 0u, 1u, 0x0000ff00u, 0u, 0u,
+                              static_cast<uint32_t>(ch)})
+      AppendLe32(&index, property);
+    AppendLe32(&index, 0);
+    for (float edge : {0.f, 0.f, 10.f, 41.f}) AppendLeFloat(&index, edge);
+  }
+  WriteBinaryFile(game.path / "cache/fontindex.dat", index);
+
+  ArtemisVfs vfs;
+  PfError storage_error;
+  REQUIRE(vfs.Mount(game.path, {}, &storage_error));
+  ArtemisTextRenderer text(&vfs);
+  REQUIRE(text.RestoreFontCache("cache/font", &error));
+  VariableStore variables;
+  std::string changed;
+  RuntimeTag select;
+  select.name = "chgmsg";
+  select.attributes["id"] = Value("text");
+  REQUIRE(text.Execute(select, &variables, &changed, &error));
+  RuntimeTag style;
+  style.name = "font";
+  style.attributes = {{"face", Value(face)}, {"size", Value(int64_t{40})},
+                      {"width", Value(int64_t{300})}, {"height", Value(int64_t{150})},
+                      {"color", Value("ff00ff00")}, {"outline", Value(int64_t{1})},
+                      {"outlinecolor", Value("000000")}, {"stack", Value(int64_t{0})}};
+  REQUIRE(text.Execute(style, &variables, &changed, &error));
+  RuntimeTag print;
+  print.name = "print";
+  print.attributes["data"] = Value(chars);
+  REQUIRE(text.Execute(print, &variables, &changed, &error));
+  const auto* surface = text.FindSurface("text");
+  REQUIRE(surface != nullptr);
+  REQUIRE(surface->image != nullptr);
+  std::vector<std::pair<int, int>> bounds;
+  for (uint32_t x : {4u, 13u, 22u, 31u}) {
+    int first = -1, last = -1;
+    for (uint32_t y = 0; y < surface->image->height; ++y) {
+      if (surface->image->pixels[(y * surface->image->width + x) * 4u + 3u]) {
+        if (first == -1) first = static_cast<int>(y);
+        last = static_cast<int>(y);
+      }
+    }
+    bounds.emplace_back(first, last);
+  }
+  REQUIRE(bounds[0].first >= 0);
+  CHECK(bounds[0].second - bounds[0].first + 1 == 42);
+  for (const auto& bound : bounds) CHECK(bound == bounds.front());
+  RuntimeTag query;
+  query.name = "var";
+  query.attributes = {{"name", Value("line_width")},
+                      {"system", Value("get_message_layer_line_width")}};
+  REQUIRE(text.QuerySystemVariable(query, &variables));
+  CHECK(variables.Get("line_width").ToNumber() == Catch::Approx(36));
+
+  RuntimeTag clear;
+  clear.name = "rp";
+  clear.attributes["backlog"] = Value(int64_t{0});
+  REQUIRE(text.Execute(clear, &variables, &changed, &error));
+  style.attributes["color"] = Value("ff0000ff");
+  REQUIRE(text.Execute(style, &variables, &changed, &error));
+  print.attributes["data"] = Value("F");
+  REQUIRE(text.Execute(print, &variables, &changed, &error));
+  bool has_blue = false, has_green = false;
+  for (size_t i = 0; i < surface->image->pixels.size(); i += 4u) {
+    if (!surface->image->pixels[i + 3u]) continue;
+    has_blue |= surface->image->pixels[i + 2u] > surface->image->pixels[i + 1u];
+    has_green |= surface->image->pixels[i + 1u] > surface->image->pixels[i + 2u];
+  }
+  CHECK(has_blue);
+  CHECK_FALSE(has_green);
+}
 
 TEST_CASE("Artemis runtime blocks script execution until transition evolution") {
   const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -9714,6 +10169,78 @@ TEST_CASE("Artemis audio open failures log without aborting the script") {
   REQUIRE(runtime.debug_variable("g.after_missing_audio") == "1");
 }
 
+TEST_CASE("Artemis desktop movie paths resolve a transcoded fullscreen video") {
+  const char* root = std::getenv("AETHER_ARTEMIS_TEST_MOVIE_ROOT");
+  if (root == nullptr) {
+    SKIP("Set AETHER_ARTEMIS_TEST_MOVIE_ROOT to a game with movie/movie.mp4");
+  }
+  ArtemisVfs vfs;
+  PfError storage_error;
+  REQUIRE(vfs.Mount(std::filesystem::u8path(root), {}, &storage_error));
+  ArtemisVideoEngine video(&vfs);
+  RuntimeTag tag;
+  tag.name = "video";
+  tag.attributes["file"] = Value("movie/movie.wmv");
+  tag.attributes["skip"] = Value("1");
+  std::string error;
+  const bool played = video.Play(tag, &error);
+  INFO(error);
+  REQUIRE(played);
+  REQUIRE(video.HasFullscreenVideo());
+  REQUIRE(video.FullscreenVideoSkippable());
+  auto frames = video.DrainFrameUpdates();
+  REQUIRE_FALSE(frames.empty());
+  REQUIRE(frames.back().fullscreen);
+  REQUIRE(frames.back().image->valid());
+  const auto first_pixels = frames.back().image->pixels;
+  bool changed = false;
+  for (int tick = 0; tick < 100 && !changed; ++tick) {
+    video.Update(40);
+    frames = video.DrainFrameUpdates();
+    for (const auto& frame : frames) {
+      changed = changed || frame.image->pixels != first_pixels;
+    }
+  }
+  REQUIRE(changed);
+  video.SkipFullscreenVideo();
+  video.Update(0);
+  REQUIRE_FALSE(video.HasFullscreenVideo());
+  REQUIRE(video.DrainFinishedVideos().size() == 1);
+  // Mobile scripts already request MP4 directly; preserve that path and the
+  // id-bearing video branch used for animated layers.
+  tag.attributes["file"] = Value("movie/movie.mp4");
+  tag.attributes["id"] = Value("test.movie");
+  REQUIRE(video.Play(tag, &error));
+  REQUIRE(video.IsPlaying("test.movie"));
+  REQUIRE_FALSE(video.HasFullscreenVideo());
+  frames = video.DrainFrameUpdates();
+  REQUIRE_FALSE(frames.empty());
+  REQUIRE_FALSE(frames.back().fullscreen);
+  video.Clear();
+  tag.attributes.erase("id");
+  tag.attributes["file"] = Value("movie/movie.wmv");
+  TemporaryGame saves{std::filesystem::temp_directory_path() /
+      ("aether-artemis-movie-runtime-" + std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()))};
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(saves.path);
+  REQUIRE(runtime.Open(std::filesystem::u8path(root)));
+  REQUIRE(runtime.Execute(tag, nullptr, &error));
+  REQUIRE(runtime.script_state() == ScriptRunState::kWaitingForExternal);
+  REQUIRE(runtime.Tick(40));
+  const auto first_frame = runtime.frame();
+  bool presented_change = false;
+  for (int tick = 0; tick < 100 && !presented_change; ++tick) {
+    REQUIRE(runtime.Tick(40));
+    presented_change = runtime.frame() != first_frame;
+  }
+  REQUIRE(presented_change);
+  RuntimeInput input;
+  input.type = RuntimeInputType::kPointerDown;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(0));
+  REQUIRE(runtime.script_state() != ScriptRunState::kError);
+}
 
 TEST_CASE("Artemis image and video open failures do not abort the script") {
   const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -11540,7 +12067,399 @@ TEST_CASE("Artemis reset implicitly persists globals and drops transient variabl
   REQUIRE(reopened.debug_variable("plain_drop") == "0");
 }
 
+TEST_CASE("Artemis compact save text rejects a third negative-spacing line") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_ROOT_PFS to run this fixture test");
+  }
 
+  PfError storage_error;
+  ArtemisVfs vfs;
+  REQUIRE(vfs.Mount(std::filesystem::path(target).parent_path(), {},
+                    &storage_error));
+  std::vector<uint8_t> font_bytes;
+  if (!vfs.ReadAll("font/SourceHanSansSC-Bold.otf", &font_bytes,
+                   &storage_error)) {
+    return;
+  }
+
+  ArtemisTextRenderer renderer(&vfs);
+  VariableStore variables;
+  std::string changed;
+  std::string error;
+
+  RuntimeTag defaults;
+  defaults.name = "fontdefault";
+  defaults.attributes["face"] = Value("font/SourceHanSansSC-Bold.otf");
+  defaults.attributes["width"] = Value(int64_t{80});
+  defaults.attributes["height"] = Value(int64_t{60});
+  defaults.attributes["size"] = Value(int64_t{26});
+  defaults.attributes["spacebottom"] = Value(int64_t{-7});
+  defaults.attributes["kerning"] = Value(int64_t{-1});
+  REQUIRE(renderer.Execute(defaults, &variables, &changed, &error));
+
+  RuntimeTag change;
+  change.name = "chgmsg";
+  change.attributes["id"] = Value("save-title");
+  REQUIRE(renderer.Execute(change, &variables, &changed, &error));
+  RuntimeTag initialize;
+  initialize.name = "fontinit";
+  REQUIRE(renderer.Execute(initialize, &variables, &changed, &error));
+  RuntimeTag print;
+  print.name = "print";
+  print.attributes["data"] = Value("天地玄黄宇宙洪荒");
+  REQUIRE(renderer.Execute(print, &variables, &changed, &error));
+
+  // Negative spacebottom tightens the next baseline but does not shorten the
+  // COneBlock used for the native vertical-overflow check. The attempted
+  // third line is therefore left empty instead of bleeding into body text.
+  RuntimeTag query;
+  query.name = "var";
+  query.attributes["name"] = Value("layout.line");
+  query.attributes["system"] = Value("get_message_layer_line_width");
+  REQUIRE(renderer.Execute(query, &variables, &changed, &error));
+  REQUIRE(variables.Get("layout.line").ToNumber() == 0);
+}
+
+TEST_CASE("Artemis native text blocks preserve word and indent layout") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_ROOT_PFS to run this fixture test");
+  }
+
+  PfError storage_error;
+  ArtemisVfs vfs;
+  REQUIRE(vfs.Mount(std::filesystem::path(target).parent_path(), {},
+                    &storage_error));
+  ArtemisRenderer renderer(&vfs);
+  VariableStore variables;
+  std::string error;
+
+  RuntimeTag font_default;
+  font_default.name = "fontdefault";
+  font_default.attributes["face"] =
+      Value("_data/font/NotoSerifJP-Regular.otf");
+  font_default.attributes["width"] = Value(int64_t{70});
+  font_default.attributes["height"] = Value(int64_t{240});
+  font_default.attributes["size"] = Value(int64_t{40});
+  REQUIRE(renderer.Execute(font_default, &variables, &error));
+  RuntimeTag change;
+  change.name = "chgmsg";
+  change.attributes["id"] = Value("98.native-layout");
+  REQUIRE(renderer.Execute(change, &variables, &error));
+  RuntimeTag font_init;
+  font_init.name = "fontinit";
+  REQUIRE(renderer.Execute(font_init, &variables, &error));
+
+  RuntimeTag wordparts;
+  wordparts.name = "wordparts";
+  wordparts.attributes["parts"] = Value("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+  REQUIRE(renderer.Execute(wordparts, &variables, &error));
+  RuntimeTag print;
+  print.name = "print";
+  print.attributes["data"] = Value("AAAA");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  double hit_x = 0;
+  double hit_y = 0;
+  // PushWithRuby rejects a whole COneBlock wider than the text layer.  If the
+  // letters were still laid out glyph-by-glyph this would incorrectly draw
+  // them on multiple lines.
+  REQUIRE_FALSE(
+      renderer.GetLayerHitPoint("98.native-layout", &hit_x, &hit_y));
+
+  RuntimeTag rp;
+  rp.name = "rp";
+  rp.attributes["backlog"] = Value(int64_t{0});
+  REQUIRE(renderer.Execute(rp, &variables, &error));
+  RuntimeTag indent;
+  indent.name = "indent";
+  indent.attributes["pair"] = Value("「」");
+  indent.attributes["range"] = Value(int64_t{1});
+  indent.attributes["logicalrange"] = Value(int64_t{1});
+  indent.attributes["nest"] = Value(int64_t{0});
+  REQUIRE(renderer.Execute(indent, &variables, &error));
+  print.attributes["data"] = Value("「");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+
+  RuntimeTag query;
+  query.name = "var";
+  query.attributes["name"] = Value("layout.line");
+  query.attributes["system"] = Value("get_message_layer_line_width");
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  const double indent_width = variables.Get("layout.line").ToNumber();
+  REQUIRE(indent_width > 0);
+  RuntimeTag indent_query;
+  indent_query.name = "var";
+  indent_query.attributes["name"] = Value("layout.indent_nest");
+  indent_query.attributes["system"] =
+      Value("get_message_layer_indent_nest");
+  REQUIRE(renderer.Execute(indent_query, &variables, &error));
+  REQUIRE(variables.Get("layout.indent_nest").ToNumber() == 1);
+  RuntimeTag linefeed;
+  linefeed.name = "rt";
+  REQUIRE(renderer.Execute(linefeed, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  REQUIRE(variables.Get("layout.line").ToNumber() ==
+          Catch::Approx(indent_width));
+
+  RuntimeTag modify;
+  modify.name = "indentmodify";
+  modify.attributes["unindent"] = Value(int64_t{1});
+  REQUIRE(renderer.Execute(modify, &variables, &error));
+  REQUIRE(renderer.Execute(linefeed, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  REQUIRE(variables.Get("layout.line").ToNumber() == 0);
+  REQUIRE(renderer.Execute(indent_query, &variables, &error));
+  REQUIRE(variables.Get("layout.indent_nest").ToNumber() == 0);
+
+  // Native CTextLayer::Push lets only prohibit-head punctuation hang beyond
+  // the right edge. Measure the target font first so the boundary assertion
+  // does not depend on a hard-coded glyph advance.
+  RuntimeTag clear = rp;
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  RuntimeTag prohibit;
+  prohibit.name = "prohibit";
+  prohibit.attributes["head"] = Value(")");
+  prohibit.attributes["foot"] = Value("");
+  REQUIRE(renderer.Execute(prohibit, &variables, &error));
+  print.attributes["data"] = Value("A");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  const int64_t letter_width =
+      static_cast<int64_t>(variables.Get("layout.line").ToNumber());
+  REQUIRE(letter_width > 0);
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  print.attributes["data"] = Value(")");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  const int64_t punctuation_width =
+      static_cast<int64_t>(variables.Get("layout.line").ToNumber());
+  REQUIRE(punctuation_width > 0);
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+
+  const int64_t narrow_width = letter_width + punctuation_width - 1;
+  RuntimeTag narrow_font;
+  narrow_font.name = "font";
+  narrow_font.attributes["stack"] = Value(int64_t{0});
+  narrow_font.attributes["width"] = Value(narrow_width);
+  narrow_font.attributes["hung"] = Value(int64_t{0});
+  REQUIRE(renderer.Execute(narrow_font, &variables, &error));
+  print.attributes["data"] = Value("A)");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  const double ordinary_line_width =
+      variables.Get("layout.line").ToNumber();
+  REQUIRE(ordinary_line_width <= narrow_width);
+
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  narrow_font.attributes["hung"] = Value(int64_t{1});
+  REQUIRE(renderer.Execute(narrow_font, &variables, &error));
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  REQUIRE(variables.Get("layout.line").ToNumber() > narrow_width);
+
+  // Once punctuation has hung outside the edge, the next ordinary block
+  // must wrap instead of extending the overhang indefinitely.
+  print.attributes["data"] = Value("A");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  REQUIRE(variables.Get("layout.line").ToNumber() <= narrow_width);
+  REQUIRE(variables.Get("layout.line").ToNumber() !=
+          ordinary_line_width + letter_width);
+
+  // COneLine::Fix performs alignment after laying out the complete line.
+  // Verify it from the rendered target font rather than only from the stored
+  // property string.
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  RuntimeTag display_font;
+  display_font.name = "font";
+  display_font.attributes["stack"] = Value(int64_t{0});
+  display_font.attributes["width"] = Value(int64_t{300});
+  display_font.attributes["height"] = Value(int64_t{300});
+  display_font.attributes["hung"] = Value(int64_t{1});
+  display_font.attributes["visible"] = Value(int64_t{1});
+  display_font.attributes["alpha"] = Value(int64_t{255});
+  display_font.attributes["xscale"] = Value(int64_t{100});
+  display_font.attributes["yscale"] = Value(int64_t{100});
+  display_font.attributes["entirexscale"] = Value(int64_t{100});
+  display_font.attributes["entireyscale"] = Value(int64_t{100});
+  display_font.attributes["rotate"] = Value(int64_t{0});
+  display_font.attributes["entirerotate"] = Value(int64_t{0});
+  display_font.attributes["vertical"] = Value(int64_t{0});
+  display_font.attributes["align"] = Value("left");
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  print.attributes["data"] = Value("A");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.GetLayerHitPoint("98.native-layout", &hit_x, &hit_y));
+  const double left_aligned_x = hit_x;
+
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["align"] = Value("center");
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.GetLayerHitPoint("98.native-layout", &hit_x, &hit_y));
+  const double center_aligned_x = hit_x;
+  REQUIRE(center_aligned_x > left_aligned_x + 50);
+
+  // COneLine survives across script blocks. Appending a second print must
+  // realign the glyphs from the first print exactly as one combined push
+  // would, rather than centering each script block independently.
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.GetLayerHitPoint("98.native-layout", &hit_x, &hit_y));
+  const double split_center_x = hit_x;
+  REQUIRE(split_center_x < center_aligned_x);
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  print.attributes["data"] = Value("AA");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.GetLayerHitPoint("98.native-layout", &hit_x, &hit_y));
+  REQUIRE(split_center_x == Catch::Approx(hit_x).margin(2.0));
+  print.attributes["data"] = Value("A");
+
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["align"] = Value("right");
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.GetLayerHitPoint("98.native-layout", &hit_x, &hit_y));
+  REQUIRE(hit_x > center_aligned_x + 50);
+
+  // The per-character CProperty transform is initialized on every COneChar.
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["align"] = Value("left");
+  display_font.attributes["alpha"] = Value(int64_t{0});
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE_FALSE(
+      renderer.GetLayerHitPoint("98.native-layout", &hit_x, &hit_y));
+
+  // `visible` belongs to the message layer wrapper, not to its glyph bitmap.
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["alpha"] = Value(int64_t{255});
+  display_font.attributes["visible"] = Value(int64_t{0});
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE_FALSE(
+      renderer.GetLayerHitPoint("98.native-layout", &hit_x, &hit_y));
+
+  // CTextLayer::Ready gives every COneBlock the same layer-local anchor.
+  // Chinese characters are separate layout blocks, so this catches the
+  // incorrect alternative where entirexscale shrinks each glyph in place
+  // while leaving the inter-character positions unscaled.
+  const auto rendered_alpha_width = [&](const std::string& id) {
+    std::vector<uint8_t> png;
+    REQUIRE(renderer.EncodeLayerPng(id, 0, 0, &png, &error));
+    RgbaImage image;
+    REQUIRE(ImageDecoder::Decode(png.data(), png.size(), "text-scale.png",
+                                 &image, &error));
+    uint32_t left = image.width;
+    uint32_t right = 0;
+    bool found = false;
+    for (uint32_t y = 0; y < image.height; ++y) {
+      for (uint32_t x = 0; x < image.width; ++x) {
+        if (image.pixels[(static_cast<size_t>(y) * image.width + x) * 4u +
+                         3u] == 0u) {
+          continue;
+        }
+        left = std::min(left, x);
+        right = std::max(right, x);
+        found = true;
+      }
+    }
+    REQUIRE(found);
+    return right - left + 1u;
+  };
+
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["visible"] = Value(int64_t{1});
+  display_font.attributes["anchorcenter"] = Value(int64_t{0});
+  display_font.attributes["entireanchorx"] = Value(int64_t{0});
+  display_font.attributes["entireanchory"] = Value(int64_t{0});
+  display_font.attributes["entirexscale"] = Value(int64_t{100});
+  display_font.attributes["entireyscale"] = Value(int64_t{100});
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  print.attributes["data"] = Value("天地");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  const uint32_t full_scale_width =
+      rendered_alpha_width("98.native-layout");
+
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["entirexscale"] = Value(int64_t{50});
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  const uint32_t half_scale_width =
+      rendered_alpha_width("98.native-layout");
+  REQUIRE(half_scale_width < full_scale_width * 0.65);
+  REQUIRE(half_scale_width > full_scale_width * 0.40);
+
+  // COneChar stores `surface advance + kerning`, but COneBlock removes the
+  // final kerning once. CJK characters are separate blocks, so a negative
+  // kerning value must not squeeze adjacent CJK glyph surfaces together.
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["entirexscale"] = Value(int64_t{100});
+  display_font.attributes["width"] = Value(int64_t{1000});
+  display_font.attributes["size"] = Value(int64_t{40});
+  display_font.attributes["kerning"] = Value(int64_t{0});
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  print.attributes["data"] = Value("天天");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  const double cjk_zero_kerning_width =
+      variables.Get("layout.line").ToNumber();
+
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["kerning"] = Value(int64_t{-8});
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  REQUIRE(variables.Get("layout.line").ToNumber() ==
+          Catch::Approx(cjk_zero_kerning_width));
+
+  // Configured Latin word-parts form one block, so the same property applies
+  // once between two letters, not once after both letters.
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["kerning"] = Value(int64_t{0});
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  print.attributes["data"] = Value("AA");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  const double latin_zero_kerning_width =
+      variables.Get("layout.line").ToNumber();
+
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["kerning"] = Value(int64_t{-8});
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.Execute(query, &variables, &error));
+  REQUIRE(variables.Get("layout.line").ToNumber() ==
+          Catch::Approx(latin_zero_kerning_width - 8.0));
+
+  // The Aikagi3 dialogue property box reserves ruby space above ordinary
+  // glyphs and includes shadow plus both outline edges in each line height:
+  // -2 + 14 + 2 - 10 + 38 + 1 + 2 - 12 = 33.
+  REQUIRE(renderer.Execute(clear, &variables, &error));
+  display_font.attributes["size"] = Value(int64_t{38});
+  display_font.attributes["spacetop"] = Value(int64_t{-2});
+  display_font.attributes["rubysize"] = Value(int64_t{14});
+  display_font.attributes["rubyshadow"] = Value(int64_t{0});
+  display_font.attributes["rubyoutline"] = Value(int64_t{1});
+  display_font.attributes["spacemiddle"] = Value(int64_t{-10});
+  display_font.attributes["spacebottom"] = Value(int64_t{-12});
+  display_font.attributes["shadow"] = Value(int64_t{1});
+  display_font.attributes["outline"] = Value(int64_t{1});
+  display_font.attributes["kerning"] = Value(int64_t{-3});
+  REQUIRE(renderer.Execute(display_font, &variables, &error));
+  print.attributes["data"] = Value("天");
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  RuntimeTag height_query = query;
+  height_query.attributes["name"] = Value("layout.height");
+  height_query.attributes["system"] = Value("get_message_layer_height");
+  REQUIRE(renderer.Execute(height_query, &variables, &error));
+  REQUIRE(variables.Get("layout.height").ToNumber() == 33);
+  REQUIRE(renderer.Execute(linefeed, &variables, &error));
+  REQUIRE(renderer.Execute(print, &variables, &error));
+  REQUIRE(renderer.Execute(height_query, &variables, &error));
+  REQUIRE(variables.Get("layout.height").ToNumber() == 66);
+}
 
 TEST_CASE("Artemis text outlines use native max-filter coverage") {
   using aetherinternal::artemis::runtime::text_raster::
@@ -11575,4 +12494,3496 @@ TEST_CASE("Artemis text outlines use native max-filter coverage") {
       128, 255, 0xffa22f23u, 0xffffffffu);
   REQUIRE(inner.coverage == 255u);
   REQUIRE(inner.color == 0xffd09791u);
+}
+
+TEST_CASE("Aikagi3 reaches startup without an obsolete Windows OS dialog") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_AIKAGI3_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_AIKAGI3_ROOT_PFS to run this fixture test");
+  }
+
+  const auto unique =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  TemporaryGame writable{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-aikagi3-" + std::to_string(unique))};
+  const char* writable_override =
+      std::getenv("AETHER_ARTEMIS_TEST_AIKAGI3_WRITABLE_ROOT");
+  const std::filesystem::path writable_path =
+      writable_override != nullptr && writable_override[0] != '\0'
+          ? std::filesystem::path(writable_override)
+          : writable.path;
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(writable_path);
+  REQUIRE(runtime.Open(std::filesystem::path(target).parent_path()));
+  REQUIRE(runtime.width() == 1024u);
+  REQUIRE(runtime.height() == 768u);
+  REQUIRE(runtime.debug_variable("t.os") == "windows");
+  REQUIRE(runtime.debug_variable("s.windowsversion") == "10");
+
+  for (size_t frame = 0; frame < 180; ++frame) {
+    const bool tick_ok = runtime.Tick(16);
+    INFO(runtime.last_error());
+    REQUIRE(tick_ok);
+    REQUIRE_FALSE(runtime.dialog_active());
+  }
+  REQUIRE(runtime.last_error().empty());
+  REQUIRE(runtime.debug_lua_variable("game.os") == "windows");
+  REQUIRE(runtime.debug_lua_variable("conf.ui_lang") == "ja");
+}
+
+TEST_CASE("Aikagi3 imports its Windows x86 global save and unlocks Special") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_AIKAGI3_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_AIKAGI3_ROOT_PFS to run this fixture test");
+  }
+
+  const std::filesystem::path source_archive(target);
+  const std::filesystem::path source_root = source_archive.parent_path();
+  const auto unique =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  TemporaryGame game{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-aikagi3-saveg-" + std::to_string(unique))};
+  std::filesystem::create_directories(game.path);
+  std::filesystem::create_symlink(source_archive, game.path / "root.pfs");
+  if (std::filesystem::exists(source_root / "root.pfs.001")) {
+    std::filesystem::create_symlink(source_root / "root.pfs.001",
+                                    game.path / "root.pfs.001");
+  }
+  REQUIRE(std::filesystem::copy_file(
+      source_root / "system.ini", game.path / "system.ini"));
+  REQUIRE(std::filesystem::copy_file(
+      source_root / "saveg.dat", game.path / "saveg.dat"));
+  if (std::filesystem::exists(source_root / "system.dat")) {
+    REQUIRE(std::filesystem::copy_file(
+        source_root / "system.dat", game.path / "system.dat"));
+  }
+
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(game.path / "app-data");
+  runtime.SetSaveInGameDirectory(true);
+  REQUIRE(runtime.Open(game.path));
+  std::optional<RuntimeUiTarget> special;
+  bool title_ready = false;
+  for (size_t frame = 0; frame < 1200 && !title_ready; ++frame) {
+    INFO(runtime.last_error());
+    REQUIRE(runtime.Tick(16));
+    for (const RuntimeUiTarget& target : runtime.click_targets()) {
+      if (target.id == "500.d.5.0") {
+        special = target;
+        break;
+      }
+    }
+    title_ready =
+        special.has_value() && !runtime.transition_active() &&
+        runtime.script_state() == ScriptRunState::kStopped;
+  }
+  INFO(runtime.last_error());
+  INFO(runtime.debug_variable("s.savepath"));
+  INFO(runtime.debug_lua_variable("gscr.extraopen"));
+  INFO(runtime.debug_lua_variable("gscr.clear"));
+  INFO(runtime.debug_lua_variable("gscr.vari.mainclear"));
+  INFO(runtime.debug_lua_variable("gscr.ev.ev_com_c01_01"));
+  INFO(runtime.debug_lua_variable("gscr.ev.ev_com_c01_02"));
+  INFO(runtime.debug_lua_variable("gscr.ev.ev_com_c01_03"));
+  INFO(runtime.debug_lua_variable("gscr.ev.ev_com_c01_04"));
+  INFO(runtime.debug_lua_variable("gscr.ev.ev_com_c01_05"));
+  REQUIRE(runtime.debug_lua_variable("gscr.extraopen") == "1");
+  REQUIRE(runtime.debug_lua_variable("gscr.clear") == "1");
+  REQUIRE(runtime.debug_lua_variable("gscr.vari.mainclear") == "1");
+  REQUIRE(runtime.debug_lua_variable("gscr.ev.ev_com_c01_01") == "1");
+  REQUIRE(runtime.debug_lua_variable("gscr.ev.ev_com_c01_02") == "1");
+  REQUIRE(runtime.debug_lua_variable("gscr.ev.ev_com_c01_03") == "1");
+  REQUIRE(runtime.debug_lua_variable("gscr.ev.ev_com_c01_04") == "1");
+  REQUIRE(runtime.debug_lua_variable("gscr.ev.ev_com_c01_05") == "1");
+  REQUIRE(runtime.debug_lua_variable("btn.name") == "ttl1");
+  REQUIRE(runtime.debug_lua_variable("btn.ttl1.dis.bt_extra") == "0");
+  std::string target_ids;
+  for (const RuntimeUiTarget& target : runtime.click_targets()) {
+    if (!target_ids.empty()) target_ids += ",";
+    target_ids += target.id;
+  }
+  INFO(target_ids);
+  REQUIRE(special.has_value());
+  REQUIRE(title_ready);
+
+  RuntimeInput input;
+  input.pointer_id = 0;
+  input.x = special->has_hit_point
+                ? special->hit_x
+                : special->left + special->width * 0.5;
+  input.y = special->has_hit_point
+                ? special->hit_y
+                : special->top + special->height * 0.5;
+  input.button = 0;
+  input.type = RuntimeInputType::kPointerMove;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  input.type = RuntimeInputType::kPointerDown;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  input.type = RuntimeInputType::kPointerUp;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  for (size_t frame = 0;
+       frame < 600 && runtime.debug_lua_variable("btn.name") == "ttl1";
+       ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  INFO(runtime.debug_lua_variable("appex.name"));
+  INFO(runtime.debug_lua_variable("btn.name"));
+  INFO(runtime.debug_lua_variable("flg.ui"));
+  REQUIRE(runtime.debug_lua_variable("btn.name") == "extr");
+  REQUIRE(runtime.debug_lua_variable("appex.name") == "cgmd");
+  for (size_t frame = 0;
+       frame < 600 &&
+       (runtime.transition_active() ||
+        runtime.script_state() != ScriptRunState::kStopped);
+       ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  REQUIRE_FALSE(runtime.transition_active());
+  REQUIRE(runtime.script_state() == ScriptRunState::kStopped);
+  for (const RuntimeUiTarget& target : runtime.click_targets()) {
+    REQUIRE(target.id != "500.d.5.0");
+  }
+
+  const auto find_click_target =
+      [&](const std::string& id) -> std::optional<RuntimeUiTarget> {
+    for (const RuntimeUiTarget& target : runtime.click_targets()) {
+      if (target.id == id) return target;
+    }
+    return std::nullopt;
+  };
+  const auto click_target = [&](const RuntimeUiTarget& target) {
+    input.x = target.has_hit_point ? target.hit_x
+                                   : target.left + target.width * 0.5;
+    input.y = target.has_hit_point ? target.hit_y
+                                   : target.top + target.height * 0.5;
+    input.button = 0;
+    input.type = RuntimeInputType::kPointerMove;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerDown;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerUp;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+  };
+  const auto wait_for_extra_page = [&](const std::string& page) {
+    for (size_t frame = 0;
+         frame < 600 &&
+         (runtime.debug_lua_variable("appex.name") != page ||
+          runtime.transition_active() ||
+          runtime.script_state() != ScriptRunState::kStopped);
+         ++frame) {
+      REQUIRE(runtime.Tick(16));
+    }
+    INFO(runtime.last_error());
+    INFO(runtime.last_input_debug());
+    REQUIRE(runtime.debug_lua_variable("appex.name") == page);
+    REQUIRE_FALSE(runtime.transition_active());
+    REQUIRE(runtime.script_state() == ScriptRunState::kStopped);
+  };
+
+  // A direct touch has no prior desktop-hover frame. The stock layer stage
+  // still delivers the tab's rollover and click in order, so all Special
+  // pages must remain selectable immediately after entering the gallery.
+  const auto memory = find_click_target("500.sy.1.2.0");
+  REQUIRE(memory.has_value());
+  click_target(*memory);
+  wait_for_extra_page("scen");
+
+  const auto music = find_click_target("500.sy.1.3.0");
+  REQUIRE(music.has_value());
+  click_target(*music);
+  wait_for_extra_page("bgmd");
+
+  const auto gallery = find_click_target("500.sy.1.1.0");
+  REQUIRE(gallery.has_value());
+  click_target(*gallery);
+  wait_for_extra_page("cgmd");
+  for (size_t frame = 0;
+       frame < 600 &&
+       (runtime.transition_active() ||
+        runtime.script_state() != ScriptRunState::kStopped);
+       ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  REQUIRE_FALSE(runtime.transition_active());
+  REQUIRE(runtime.script_state() == ScriptRunState::kStopped);
+
+  // The fourth thumbnail in the second row is ev_com_h08.  It contains
+  // eleven unlocked variants in the supplied global save, so a primary click
+  // in its viewer must advance to the next variant instead of closing it.
+  const auto cg08 = find_click_target("500.z.bt.8.0");
+  REQUIRE(cg08.has_value());
+  input.x = cg08->has_hit_point ? cg08->hit_x
+                                : cg08->left + cg08->width * 0.5;
+  input.y = cg08->has_hit_point ? cg08->hit_y
+                                : cg08->top + cg08->height * 0.5;
+  input.button = 0;
+  input.type = RuntimeInputType::kPointerMove;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  input.type = RuntimeInputType::kPointerDown;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  input.type = RuntimeInputType::kPointerUp;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  for (size_t frame = 0;
+       frame < 600 &&
+       runtime.debug_lua_variable("flg.excgbuff.set") != "ev_com_h08";
+       ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  INFO(runtime.last_error());
+  INFO(runtime.last_input_debug());
+  INFO(runtime.debug_lua_variable("flg.excgbuff.set"));
+  INFO(runtime.debug_lua_variable("flg.excgbuff.count"));
+  INFO(runtime.debug_lua_variable("flg.excgbuff.max"));
+  INFO(runtime.debug_lua_variable("flg.cgcg"));
+  INFO(runtime.debug_lua_variable("flg.btnstop"));
+  REQUIRE(runtime.debug_lua_variable("flg.excgbuff.set") == "ev_com_h08");
+  REQUIRE(runtime.debug_lua_variable("flg.excgbuff.count") == "1");
+  REQUIRE(runtime.debug_lua_variable("flg.excgbuff.max") == "11");
+  const auto has_viewer_layer = [&]() {
+    const std::vector<std::string> ids = runtime.layer_ids();
+    return std::any_of(ids.begin(), ids.end(), [](const std::string& id) {
+      return id == "600" || id.rfind("600.", 0) == 0;
+    });
+  };
+  const auto viewer_ready = [&]() {
+    return !runtime.transition_active() &&
+           runtime.script_state() == ScriptRunState::kWaitingForInput &&
+           has_viewer_layer();
+  };
+  for (size_t frame = 0; frame < 600 && !viewer_ready(); ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  REQUIRE(viewer_ready());
+
+  input.x = 512;
+  input.y = 384;
+  input.button = 0;
+  input.type = RuntimeInputType::kPointerMove;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  input.type = RuntimeInputType::kPointerDown;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  input.type = RuntimeInputType::kPointerUp;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  for (size_t frame = 0;
+       frame < 600 &&
+       runtime.debug_lua_variable("flg.excgbuff.count") == "1";
+       ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  INFO(runtime.last_error());
+  INFO(runtime.last_input_debug());
+  INFO(runtime.debug_lua_variable("flg.excgbuff.set"));
+  INFO(runtime.debug_lua_variable("flg.excgbuff.count"));
+  INFO(runtime.debug_lua_variable("flg.excgbuff.max"));
+  REQUIRE(runtime.debug_lua_variable("flg.excgbuff.set") == "ev_com_h08");
+  REQUIRE(runtime.debug_lua_variable("flg.excgbuff.count") == "2");
+  REQUIRE(runtime.debug_lua_variable("flg.excgbuff.max") == "11");
+  for (size_t frame = 0; frame < 600 && !viewer_ready(); ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  std::string cg_trace;
+  for (const auto& command : runtime.command_trace()) {
+    if (!cg_trace.empty()) cg_trace += " | ";
+    cg_trace += command;
+  }
+  INFO(cg_trace);
+  REQUIRE(viewer_ready());
+  for (size_t frame = 0; frame < 4; ++frame) {
+    REQUIRE(runtime.Tick(16));
+    REQUIRE(viewer_ready());
+    REQUIRE(runtime.debug_lua_variable("flg.excgbuff.count") == "2");
+  }
+
+  // The game's MANUAL/CANCEL table maps the secondary pointer button to
+  // native key 2.  That input exits the viewer without consuming another
+  // image in the sequence.
+  input.button = 1;
+  input.type = RuntimeInputType::kPointerDown;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  input.type = RuntimeInputType::kPointerUp;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  for (size_t frame = 0; frame < 600 && has_viewer_layer(); ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  std::string cg_exit_trace;
+  for (const auto& command : runtime.command_trace()) {
+    if (!cg_exit_trace.empty()) cg_exit_trace += " | ";
+    cg_exit_trace += command;
+  }
+  INFO(runtime.last_error());
+  INFO(runtime.last_input_debug());
+  INFO(cg_exit_trace);
+  REQUIRE_FALSE(has_viewer_layer());
+  REQUIRE(runtime.debug_lua_variable("flg.excgbuff.count") == "2");
+}
+
+TEST_CASE("Aikagi3 Start skip button advances dialogue without more input") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_AIKAGI3_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_AIKAGI3_ROOT_PFS to run this fixture test");
+  }
+
+  const std::filesystem::path source_archive(target);
+  const std::filesystem::path source_root = source_archive.parent_path();
+  const auto unique =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  TemporaryGame game{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-aikagi3-skip-" + std::to_string(unique))};
+  std::filesystem::create_directories(game.path);
+  std::filesystem::create_symlink(source_archive, game.path / "root.pfs");
+  if (std::filesystem::exists(source_root / "root.pfs.001")) {
+    std::filesystem::create_symlink(source_root / "root.pfs.001",
+                                    game.path / "root.pfs.001");
+  }
+  REQUIRE(std::filesystem::copy_file(
+      source_root / "system.ini", game.path / "system.ini"));
+  for (const char* filename : {"saveg.dat", "system.dat"}) {
+    if (std::filesystem::exists(source_root / filename)) {
+      REQUIRE(std::filesystem::copy_file(source_root / filename,
+                                         game.path / filename));
+    }
+  }
+
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(game.path / "app-data");
+  runtime.SetSaveInGameDirectory(true);
+  REQUIRE(runtime.Open(game.path));
+
+  const auto find_target =
+      [&](const std::string& id) -> std::optional<RuntimeUiTarget> {
+    for (const RuntimeUiTarget& candidate : runtime.click_targets()) {
+      if (candidate.id == id) return candidate;
+    }
+    return std::nullopt;
+  };
+  const auto tick_until = [&](const auto& predicate, size_t frames) {
+    for (size_t frame = 0; frame < frames; ++frame) {
+      if (predicate()) return true;
+      INFO(runtime.last_error());
+      REQUIRE(runtime.Tick(16));
+    }
+    return predicate();
+  };
+  const auto click = [&](const RuntimeUiTarget& target) {
+    RuntimeInput input;
+    input.pointer_id = 0;
+    input.x = target.has_hit_point
+                  ? target.hit_x
+                  : target.left + target.width * 0.5;
+    input.y = target.has_hit_point
+                  ? target.hit_y
+                  : target.top + target.height * 0.5;
+    input.button = 0;
+    input.type = RuntimeInputType::kPointerMove;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerDown;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerUp;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+  };
+
+  const std::string start_id = "500.d.1.0";
+  REQUIRE(tick_until(
+      [&] {
+        return !runtime.transition_active() &&
+               runtime.script_state() == ScriptRunState::kStopped &&
+               find_target(start_id).has_value();
+      },
+      1200));
+  click(*find_target(start_id));
+
+  const std::string skip_id = "1.80.mw.bt.dc.1.13.0";
+  REQUIRE(tick_until(
+      [&] {
+        const auto target = find_target(skip_id);
+        return !runtime.transition_active() &&
+               runtime.script_state() == ScriptRunState::kWaitingForInput &&
+               target.has_value() &&
+               (target->center_hit || target->has_hit_point);
+      },
+      2400));
+  const auto stack_before = runtime.script_stack();
+  REQUIRE_FALSE(stack_before.empty());
+  const std::string file_before =
+      stack_before.back().fields.at("file").ToString();
+  const std::string index_before =
+      stack_before.back().fields.at("index").ToString();
+  const size_t trace_before = runtime.command_trace().size();
+
+  const RuntimeUiTarget skip_target = *find_target(skip_id);
+  INFO("skip target bounds: "
+       << skip_target.left << "," << skip_target.top << " "
+       << skip_target.width << "x" << skip_target.height
+       << " hit=" << skip_target.has_hit_point << " "
+       << skip_target.hit_x << "," << skip_target.hit_y);
+  click(skip_target);
+  INFO(runtime.last_input_debug());
+  INFO(runtime.debug_lua_variable("flg.skipmode"));
+  INFO(runtime.debug_lua_variable("flg.skip"));
+  INFO(runtime.debug_lua_variable("scr.areadflag"));
+  INFO(runtime.debug_lua_variable("conf.messkip"));
+  INFO(runtime.debug_lua_variable("btn.name"));
+  INFO(runtime.debug_lua_variable("btn.cursor"));
+  INFO(runtime.debug_lua_variable("btn.adv.dis.bt_skip"));
+  INFO(runtime.debug_lua_variable("scr.select"));
+  INFO(runtime.debug_lua_variable("scr.adv.menu"));
+  INFO(runtime.debug_lua_variable("scr.adv.selecthide"));
+  INFO(runtime.debug_variable("s.status.commandskip"));
+
+  const auto has_advanced = [&] {
+    const auto stack = runtime.script_stack();
+    if (stack.empty()) return true;
+    const auto& fields = stack.back().fields;
+    return fields.at("file").ToString() != file_before ||
+           fields.at("index").ToString() != index_before ||
+           runtime.command_trace().size() > trace_before + 8u;
+  };
+  // A short read section can reach its native skip-stop marker in the same
+  // Execute call. Accept either an active mode or an already-advanced caret,
+  // but never require another physical click.
+  bool advanced_without_input = has_advanced();
+  REQUIRE((runtime.debug_variable("s.status.commandskip") == "1" ||
+           advanced_without_input));
+  for (size_t frame = 0; frame < 60 && !advanced_without_input; ++frame) {
+    INFO(runtime.last_error());
+    REQUIRE(runtime.Tick(16));
+    advanced_without_input = has_advanced();
+  }
+  INFO(runtime.last_script_debug_message());
+  REQUIRE(advanced_without_input);
+  REQUIRE(runtime.last_error().empty());
+}
+
+TEST_CASE("target game root.pfs has the expected independently verified index") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_ROOT_PFS to run this fixture test");
+  }
+
+  PfError error;
+  auto archive = PfArchive::Open(target, {}, &error);
+  INFO(error.message);
+  REQUIRE(archive != nullptr);
+  REQUIRE(archive->version() == PfVersion::kPf8);
+  REQUIRE(archive->index_size() == 804755u);
+  REQUIRE(archive->entries().size() == 11870u);
+
+  std::vector<uint8_t> system_ini;
+  REQUIRE(archive->ReadAll("system.ini", &system_ini, &error));
+  REQUIRE(Hex(ComputeSha1(system_ini.data(), system_ini.size())) ==
+          "e169c7262de4f5f5b96695f32471d45881ca4a00");
+  std::vector<uint8_t> first_iet;
+  REQUIRE(archive->ReadAll("system/first.iet", &first_iet, &error));
+  REQUIRE(Hex(ComputeSha1(first_iet.data(), first_iet.size())) ==
+          "3be11caca7be7b5adb433b6ea99200d6282cf073");
+
+  ArtemisVfs vfs;
+  REQUIRE(vfs.Mount(std::filesystem::path(target).parent_path(), {}, &error));
+  REQUIRE(vfs.Exists("video/hikari.mpg"));
+  auto loose_video = vfs.Open("video/hikari.mpg", &error);
+  REQUIRE(loose_video != nullptr);
+  std::array<uint8_t, 4> video_magic{};
+  size_t bytes_read = 0;
+  REQUIRE(loose_video->Read(video_magic.data(), video_magic.size(), &bytes_read,
+                            &error));
+  REQUIRE(video_magic == std::array<uint8_t, 4>{0x00, 0x00, 0x01, 0xba});
+
+  ArtemisRenderer renderer(&vfs);
+  renderer.Resize(1920, 1080);
+  RuntimeTag logo;
+  logo.name = "lyc";
+  logo.attributes["id"] = Value("0");
+  logo.attributes["file"] = Value("logo/logo");
+  std::string render_error;
+  REQUIRE(renderer.Execute(logo, nullptr, &render_error));
+  RuntimeTag flip;
+  flip.name = "flip";
+  REQUIRE(renderer.Execute(flip, nullptr, &render_error));
+  REQUIRE(renderer.frame().size() == 1920u * 1080u * 4u);
+  REQUIRE(std::any_of(renderer.frame().begin() + 3, renderer.frame().end(),
+                      [](uint8_t value) { return value != 0; }));
+
+  RuntimeTag font_default;
+  font_default.name = "fontdefault";
+  font_default.attributes["face"] =
+      Value("_data/font/NotoSerifJP-Regular.otf");
+  font_default.attributes["left"] = Value(int64_t{120});
+  font_default.attributes["top"] = Value(int64_t{820});
+  font_default.attributes["width"] = Value(int64_t{1200});
+  font_default.attributes["height"] = Value(int64_t{180});
+  font_default.attributes["size"] = Value(int64_t{54});
+  font_default.attributes["color"] = Value("0xffffffff");
+  REQUIRE(renderer.Execute(font_default, nullptr, &render_error));
+  RuntimeTag change_message;
+  change_message.name = "chgmsg";
+  change_message.attributes["id"] = Value("98.dialogue");
+  REQUIRE(renderer.Execute(change_message, nullptr, &render_error));
+  RuntimeTag font_init;
+  font_init.name = "fontinit";
+  REQUIRE(renderer.Execute(font_init, nullptr, &render_error));
+  RuntimeTag print;
+  print.name = "print";
+  print.attributes["data"] = Value("天作之合の私たち");
+  REQUIRE(renderer.Execute(print, nullptr, &render_error));
+  REQUIRE(renderer.Execute(flip, nullptr, &render_error));
+  double text_x = 0;
+  double text_y = 0;
+  REQUIRE(renderer.GetLayerHitPoint("98.dialogue", &text_x, &text_y));
+  REQUIRE(text_x >= 120);
+  REQUIRE(text_y >= 820);
+
+  change_message.attributes["id"] = Value("98.link");
+  REQUIRE(renderer.Execute(change_message, nullptr, &render_error));
+  REQUIRE(renderer.Execute(font_init, nullptr, &render_error));
+  RuntimeTag link;
+  link.name = "link";
+  link.attributes["label"] = Value("native_link");
+  link.attributes["type"] = Value("1");
+  link.attributes["color"] = Value("0xff00ff00");
+  link.attributes["shadowcolor"] = Value("0xff000000");
+  link.attributes["outlinecolor"] = Value("0xff000000");
+  REQUIRE(renderer.Execute(link, nullptr, &render_error));
+  print.attributes["data"] = Value("リンク");
+  REQUIRE(renderer.Execute(print, nullptr, &render_error));
+  RuntimeTag link_close;
+  link_close.name = "/link";
+  REQUIRE(renderer.Execute(link_close, nullptr, &render_error));
+  REQUIRE(renderer.GetLayerHitPoint("98.link", &text_x, &text_y));
+  const auto link_hit = renderer.TextLinkAt(text_x, text_y);
+  REQUIRE(link_hit.has_value());
+  REQUIRE(link_hit->event.attributes.at("label").ToString() == "native_link");
+  RuntimeTag link_state;
+  link_state.name = "linkdisable";
+  REQUIRE(renderer.Execute(link_state, nullptr, &render_error));
+  REQUIRE_FALSE(renderer.TextLinkAt(text_x, text_y).has_value());
+  link_state.name = "linkreset";
+  REQUIRE(renderer.Execute(link_state, nullptr, &render_error));
+  REQUIRE(renderer.TextLinkAt(text_x, text_y).has_value());
+  REQUIRE(renderer.Execute(flip, nullptr, &render_error));
+  const std::vector<uint8_t> ordinary_link_frame = renderer.frame();
+  renderer.SetTextLinkHovered(link_hit->id, true);
+  renderer.Update(250);
+  REQUIRE(renderer.frame() != ordinary_link_frame);
+  // A second pointer owns the same COneLink emphasis. Leaving with only one
+  // pointer must not begin the rollout half-cycle.
+  renderer.SetTextLinkHovered(link_hit->id, true);
+  renderer.SetTextLinkHovered(link_hit->id, false);
+  renderer.Update(250);
+  REQUIRE(renderer.frame() != ordinary_link_frame);
+  renderer.SetTextLinkHovered(link_hit->id, false);
+  renderer.Update(500);
+  REQUIRE(renderer.frame() == ordinary_link_frame);
+
+  change_message.attributes["id"] = Value("98.ruby_base");
+  REQUIRE(renderer.Execute(change_message, nullptr, &render_error));
+  REQUIRE(renderer.Execute(font_init, nullptr, &render_error));
+  print.attributes["data"] = Value("私");
+  REQUIRE(renderer.Execute(print, nullptr, &render_error));
+  std::vector<uint8_t> base_png;
+  REQUIRE(renderer.EncodeLayerPng("98.ruby_base", 0, 0, &base_png,
+                                  &render_error));
+  RgbaImage base_image;
+  REQUIRE(ImageDecoder::Decode(base_png.data(), base_png.size(), "base.png",
+                               &base_image, &render_error));
+
+  change_message.attributes["id"] = Value("98.ruby");
+  REQUIRE(renderer.Execute(change_message, nullptr, &render_error));
+  REQUIRE(renderer.Execute(font_init, nullptr, &render_error));
+  RuntimeTag ruby;
+  ruby.name = "ruby";
+  ruby.attributes["text"] = Value("わたし");
+  REQUIRE(renderer.Execute(ruby, nullptr, &render_error));
+  REQUIRE(renderer.Execute(print, nullptr, &render_error));
+  RuntimeTag ruby_close;
+  ruby_close.name = "/ruby";
+  REQUIRE(renderer.Execute(ruby_close, nullptr, &render_error));
+  std::vector<uint8_t> ruby_png;
+  REQUIRE(renderer.EncodeLayerPng("98.ruby", 0, 0, &ruby_png,
+                                  &render_error));
+  RgbaImage ruby_image;
+  REQUIRE(ImageDecoder::Decode(ruby_png.data(), ruby_png.size(), "ruby.png",
+                               &ruby_image, &render_error));
+  const auto last_alpha_row = [](const RgbaImage& image) {
+    uint32_t result = 0;
+    for (uint32_t y = 0; y < image.height; ++y) {
+      for (uint32_t x = 0; x < image.width; ++x) {
+        if (image.pixels[(static_cast<size_t>(y) * image.width + x) * 4u +
+                         3u] != 0u) {
+          result = y;
+          break;
+        }
+      }
+    }
+    return result;
+  };
+  // Native lysave/EncodeLayerPng flips ordinary layer rows. Ruby sits above
+  // the base in layer coordinates, so its saved PNG reaches a later row.
+  REQUIRE(last_alpha_row(ruby_image) > last_alpha_row(base_image));
+
+  RuntimeTag tween_message = change_message;
+  tween_message.attributes["id"] = Value("98.tween");
+  REQUIRE(renderer.Execute(tween_message, nullptr, &render_error));
+  REQUIRE(renderer.Execute(font_init, nullptr, &render_error));
+  RuntimeTag scene_tween;
+  scene_tween.name = "scetween";
+  scene_tween.attributes["mode"] = Value("init");
+  scene_tween.attributes["type"] = Value("in");
+  REQUIRE(renderer.Execute(scene_tween, nullptr, &render_error));
+  scene_tween.attributes["mode"] = Value("add");
+  scene_tween.attributes["param"] = Value("alpha");
+  scene_tween.attributes["diff"] = Value(int64_t{-255});
+  scene_tween.attributes["time"] = Value(int64_t{100});
+  scene_tween.attributes["delay"] = Value(int64_t{10});
+  scene_tween.attributes["ease"] = Value("easein_quad");
+  REQUIRE(renderer.Execute(scene_tween, nullptr, &render_error));
+  print.attributes["data"] = Value("文字");
+  REQUIRE(renderer.Execute(print, nullptr, &render_error));
+  REQUIRE(renderer.GetLayerHitPoint("98.tween", &text_x, &text_y));
+  RuntimeTag at_mark;
+  at_mark.name = "@";
+  REQUIRE(renderer.Execute(at_mark, nullptr, &render_error));
+  REQUIRE_FALSE(renderer.GetLayerHitPoint("98.tween", &text_x, &text_y));
+  renderer.Update(50);
+  REQUIRE(renderer.GetLayerHitPoint("98.tween", &text_x, &text_y));
+  renderer.Update(60);
+
+  scene_tween.attributes.clear();
+  scene_tween.attributes["mode"] = Value("init");
+  scene_tween.attributes["type"] = Value("out");
+  REQUIRE(renderer.Execute(scene_tween, nullptr, &render_error));
+  scene_tween.attributes["mode"] = Value("add");
+  scene_tween.attributes["param"] = Value("entirealpha");
+  scene_tween.attributes["diff"] = Value(int64_t{-255});
+  scene_tween.attributes["time"] = Value(int64_t{100});
+  REQUIRE(renderer.Execute(scene_tween, nullptr, &render_error));
+  RuntimeTag clear_text;
+  clear_text.name = "rp";
+  REQUIRE(renderer.Execute(clear_text, nullptr, &render_error));
+  REQUIRE(renderer.GetLayerHitPoint("98.tween", &text_x, &text_y));
+  renderer.Update(100);
+  REQUIRE_FALSE(renderer.GetLayerHitPoint("98.tween", &text_x, &text_y));
+
+  // CommandSceout/Scein assign asynchronous visibility tweens and record
+  // their script block without installing a script wait or completion rewind.
+  print.attributes["data"] = Value("表示");
+  REQUIRE(renderer.Execute(print, nullptr, &render_error));
+  scene_tween.attributes.clear();
+  scene_tween.attributes["mode"] = Value("init");
+  scene_tween.attributes["type"] = Value("hide");
+  REQUIRE(renderer.Execute(scene_tween, nullptr, &render_error));
+  scene_tween.attributes["mode"] = Value("add");
+  scene_tween.attributes["param"] = Value("alpha");
+  scene_tween.attributes["diff"] = Value(int64_t{-255});
+  scene_tween.attributes["time"] = Value(int64_t{80});
+  REQUIRE(renderer.Execute(scene_tween, nullptr, &render_error));
+  RuntimeTag scene_out;
+  scene_out.name = "sceout";
+  REQUIRE(renderer.Execute(scene_out, nullptr, &render_error));
+  REQUIRE_FALSE(renderer.text_tween_wait_active());
+  REQUIRE(renderer.input_text_tween_active());
+  renderer.Update(79);
+  REQUIRE_FALSE(renderer.DrainTextTweenCompletion());
+  renderer.Update(1);
+  REQUIRE_FALSE(renderer.DrainTextTweenCompletion());
+  REQUIRE_FALSE(renderer.input_text_tween_active());
+  REQUIRE_FALSE(renderer.text_tween_wait_active());
+
+  // CommandWait scenario=1 and CommandAtMark both assign the configured
+  // incoming glyph tween. The former resumes its caret on completion; the
+  // latter stays on status 1 after an early click finishes the glyphs.
+  print.attributes["data"] = Value("场景等待");
+  REQUIRE(renderer.Execute(print, nullptr, &render_error));
+  RuntimeTag scenario_wait;
+  scenario_wait.name = "wait";
+  scenario_wait.attributes["scenario"] = Value(int64_t{1});
+  scenario_wait.attributes["input"] = Value(int64_t{1});
+  REQUIRE(renderer.Execute(scenario_wait, nullptr, &render_error));
+  REQUIRE(renderer.text_tween_wait_active());
+  REQUIRE(renderer.input_text_tween_active());
+  REQUIRE(renderer.FinishTextTweenWait());
+  REQUIRE(renderer.DrainTextTweenCompletion());
+  REQUIRE_FALSE(renderer.text_tween_wait_active());
+
+  print.attributes["data"] = Value("点击停点");
+  REQUIRE(renderer.Execute(print, nullptr, &render_error));
+  REQUIRE(renderer.Execute(at_mark, nullptr, &render_error));
+  REQUIRE_FALSE(renderer.text_tween_wait_active());
+  REQUIRE(renderer.input_text_tween_active());
+  REQUIRE(renderer.FinishInputTextTween());
+  REQUIRE_FALSE(renderer.input_text_tween_active());
+
+  ArtemisAudioEngine audio(&vfs);
+  RuntimeTag play_sound;
+  play_sound.name = "seplay";
+  play_sound.attributes["id"] = Value("test.voice");
+  play_sound.attributes["file"] = Value("_sound/se/se_01");
+  play_sound.attributes["gain"] = Value(int64_t{0});
+  play_sound.attributes["loop"] = Value(int64_t{0});
+  std::string audio_error;
+  REQUIRE(audio.Execute(play_sound, &audio_error));
+  const auto playing_sounds = audio.GetSoundInfo("test.voice");
+  REQUIRE(playing_sounds.size() == 1u);
+  REQUIRE(playing_sounds.front().playing);
+  REQUIRE(playing_sounds.front().start_time_ms != 0u);
+  REQUIRE(playing_sounds.front().file == "_sound/se/se_01.ogg");
+  RuntimeTag stop_sound;
+  stop_sound.name = "sestop";
+  stop_sound.attributes["id"] = Value("test.voice");
+  REQUIRE(audio.Execute(stop_sound, &audio_error));
+  audio.Update(1);
+  REQUIRE(audio.GetSoundInfo("test.voice").empty());
+
+  ArtemisVideoEngine video(&vfs);
+  RuntimeTag play_video;
+  play_video.name = "video";
+  play_video.attributes["id"] = Value("test.movie");
+  play_video.attributes["file"] = Value("video/hikari.mpg");
+  std::string video_error;
+  REQUIRE(video.Play(play_video, &video_error));
+  REQUIRE(video.IsPlaying("test.movie"));
+  video.StopTree("test");
+  REQUIRE_FALSE(video.IsPlaying("test.movie"));
+  REQUIRE(video.DrainFrameUpdates().empty());
+
+  REQUIRE(video.Play(play_video, &video_error));
+  auto video_frames = video.DrainFrameUpdates();
+  REQUIRE_FALSE(video_frames.empty());
+  REQUIRE(video_frames.back().id == "test.movie");
+  REQUIRE(video_frames.back().image != nullptr);
+  REQUIRE(video_frames.back().image->valid());
+  video.Clear();
+
+  const std::string encrypted_video =
+      "_data/fgimage/parts_ほまれ/中/a/mov/101.ogv";
+  REQUIRE(vfs.Exists(encrypted_video));
+  play_video.attributes["file"] = Value(encrypted_video);
+  REQUIRE(video.Play(play_video, &video_error));
+  video_frames = video.DrainFrameUpdates();
+  REQUIRE_FALSE(video_frames.empty());
+  REQUIRE(video_frames.back().image->valid());
+  REQUIRE(std::any_of(video_frames.back().image->pixels.begin() + 3u,
+                      video_frames.back().image->pixels.end(),
+                      [channel = size_t{3}](uint8_t value) mutable {
+                        const bool alpha = channel == 3u;
+                        channel = (channel + 1u) & 3u;
+                        return alpha && value < 255u;
+                      }));
+  video.Clear();
+
+  IetParser iet_parser;
+  size_t parsed_scripts = 0;
+  for (const auto& entry : archive->entries()) {
+    std::string normalized_path = entry.path;
+    std::replace(normalized_path.begin(), normalized_path.end(), '\\', '/');
+    const bool iet = entry.path.size() >= 4u &&
+                     entry.path.compare(entry.path.size() - 4u, 4u, ".iet") == 0;
+    const bool scenario_text =
+        normalized_path.rfind("scenario/main/", 0) == 0 && entry.path.size() >= 4u &&
+        entry.path.compare(entry.path.size() - 4u, 4u, ".txt") == 0;
+    if (!iet && !scenario_text) continue;
+    std::vector<uint8_t> script_bytes;
+    REQUIRE(archive->ReadAll(entry.path, &script_bytes, &error));
+    IetDocument document;
+    IetParseError parse_error;
+    const bool parsed = iet_parser.Parse(entry.path, script_bytes.data(),
+                                         script_bytes.size(), &document,
+                                         &parse_error);
+    INFO(entry.path << ":" << parse_error.line << ": " << parse_error.message);
+    REQUIRE(parsed);
+    ++parsed_scripts;
+  }
+  REQUIRE(parsed_scripts == 73u);
+
+  RecordingCommandSink sink;
+  ArtemisScriptEngine engine(&vfs, &sink);
+  ScriptEngineError engine_error;
+  REQUIRE(engine.Boot("WINDOWS", &engine_error));
+  const ScriptRunState boot_state = engine.Step(250000, &engine_error);
+  INFO(engine_error.file << ":" << engine_error.line << ": "
+                         << engine_error.message);
+  REQUIRE(boot_state != ScriptRunState::kError);
+  REQUIRE((engine.stack_depth() != 0u ||
+           boot_state == ScriptRunState::kExited));
+}
+
+TEST_CASE("Artemis local package corpus parses every script and boots") {
+  const char* corpus = std::getenv("AETHER_ARTEMIS_TEST_CORPUS_ROOTS");
+  if (corpus == nullptr || corpus[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_CORPUS_ROOTS to run this fixture test");
+  }
+
+  const auto normalize = [](std::string value) {
+    std::replace(value.begin(), value.end(), '\\', '/');
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char character) {
+                     return character < 0x80u
+                                ? static_cast<char>(std::tolower(character))
+                                : static_cast<char>(character);
+                   });
+    return value;
+  };
+  const auto is_script = [&](const std::string& path) {
+    const std::string normalized = normalize(path);
+    return (normalized.size() >= 4u &&
+            normalized.compare(normalized.size() - 4u, 4u, ".iet") == 0) ||
+           (normalized.rfind("scenario/main/", 0) == 0 &&
+            normalized.size() >= 4u &&
+            normalized.compare(normalized.size() - 4u, 4u, ".txt") == 0);
+  };
+
+  std::istringstream roots(corpus);
+  std::string root_text;
+  size_t package_count = 0;
+  size_t parsed_script_count = 0;
+  size_t tag_count = 0;
+  std::map<std::string, size_t> command_counts;
+  std::map<std::string, std::set<std::string>> command_shapes;
+  std::set<std::string> native_commands_seen;
+  std::set<std::string> custom_commands;
+  std::set<std::string> labels;
+  TemporaryGame writable{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-corpus-" +
+       std::to_string(std::chrono::steady_clock::now()
+                          .time_since_epoch()
+                          .count()))};
+
+  while (std::getline(roots, root_text)) {
+    if (root_text.empty()) continue;
+    const std::filesystem::path root(root_text);
+    CAPTURE(root);
+    ArtemisVfs vfs;
+    PfError storage_error;
+    REQUIRE(vfs.Mount(root, {}, &storage_error));
+    INFO(storage_error.message);
+
+    std::set<std::string> parsed_paths;
+    IetParser parser;
+    size_t package_scripts = 0;
+    for (const auto& archive : vfs.archives()) {
+      REQUIRE(archive != nullptr);
+      for (const auto& entry : archive->entries()) {
+        if (!is_script(entry.path)) continue;
+        const std::string logical_path = normalize(entry.path);
+        if (!parsed_paths.insert(logical_path).second) continue;
+        std::vector<uint8_t> bytes;
+        REQUIRE(vfs.ReadAll(entry.path, &bytes, &storage_error));
+        IetDocument document;
+        IetParseError parse_error;
+        const bool parsed = parser.Parse(entry.path, bytes.data(), bytes.size(),
+                                         &document, &parse_error);
+        INFO(entry.path << ":" << parse_error.line << ":"
+                        << parse_error.column << ": "
+                        << parse_error.message);
+        REQUIRE(parsed);
+        ++package_scripts;
+        ++parsed_script_count;
+
+        for (const auto& node : document.nodes()) {
+          if (node.type == IetNodeType::kLabel) {
+            labels.insert(normalize(node.name));
+            continue;
+          }
+          if (node.type == IetNodeType::kAtMark) {
+            ++command_counts["@"];
+            native_commands_seen.insert("@");
+            ++tag_count;
+            continue;
+          }
+          if (node.type != IetNodeType::kTag) continue;
+          std::string command = normalize(node.name);
+          if (node.closing) command.insert(command.begin(), '/');
+          ++command_counts[command];
+          ++tag_count;
+          std::vector<std::string> attributes;
+          attributes.reserve(node.attributes.size());
+          for (const auto& attribute : node.attributes) {
+            attributes.push_back(normalize(attribute.name));
+          }
+          std::sort(attributes.begin(), attributes.end());
+          std::string shape;
+          for (const std::string& attribute : attributes) {
+            if (!shape.empty()) shape += ',';
+            shape += attribute;
+          }
+          command_shapes[command].insert(std::move(shape));
+          if (ArtemisScriptEngine::IsNativeBuiltinCommand(
+                  command, ArtemisNativeVariant::kCompatibleV2)) {
+            native_commands_seen.insert(command);
+          } else if (command != "else" && command != "/if" &&
+                     command != "/loop") {
+            custom_commands.insert(command);
+          }
+        }
+      }
+    }
+    INFO("package scripts: " << package_scripts);
+    REQUIRE(package_scripts > 0u);
+
+    ArtemisRuntime runtime;
+    runtime.SetWritablePath(writable.path /
+                            ("package-" + std::to_string(package_count)));
+    const bool opened = runtime.Open(root);
+    INFO(runtime.last_error());
+    INFO(runtime.last_script_debug_message());
+    REQUIRE(opened);
+    for (size_t frame = 0; frame < 30u; ++frame) {
+      const auto state = runtime.script_state();
+      if (state == ScriptRunState::kError ||
+          state == ScriptRunState::kExited ||
+          state == ScriptRunState::kStopped ||
+          state == ScriptRunState::kWaitingForInput ||
+          state == ScriptRunState::kWaitingForExternal) {
+        break;
+      }
+      REQUIRE(runtime.Tick(16));
+    }
+    INFO(runtime.last_error());
+    INFO(runtime.last_script_debug_message());
+    REQUIRE(runtime.script_state() != ScriptRunState::kError);
+    ++package_count;
+  }
+
+  std::set<std::string> unresolved_custom_commands;
+  for (const std::string& command : custom_commands) {
+    const std::string macro = command.rfind('/', 0) == 0
+                                  ? command.substr(1)
+                                  : command;
+    if (labels.find(macro) == labels.end() &&
+        command.rfind('&', 0) != 0) {
+      unresolved_custom_commands.insert(command);
+    }
+  }
+  std::string unresolved_summary;
+  size_t summarized = 0;
+  for (const std::string& command : unresolved_custom_commands) {
+    if (summarized++ == 40u) {
+      unresolved_summary += ",...";
+      break;
+    }
+    if (!unresolved_summary.empty()) unresolved_summary += ',';
+    unresolved_summary += command;
+  }
+  std::string unused_native_summary;
+  for (const std::string& command : ArtemisScriptEngine::NativeBuiltinCommands(
+           ArtemisNativeVariant::kCompatibleV2)) {
+    if (native_commands_seen.find(command) != native_commands_seen.end()) {
+      continue;
+    }
+    if (!unused_native_summary.empty()) unused_native_summary += ',';
+    unused_native_summary += command;
+  }
+  INFO("corpus packages=" << package_count
+                           << " scripts=" << parsed_script_count
+                           << " tags=" << tag_count
+                           << " commands=" << command_counts.size()
+                           << " native-used=" << native_commands_seen.size()
+                           << " custom/macros=" << custom_commands.size()
+                           << " unresolved-custom="
+                           << unresolved_custom_commands.size() << " ["
+                           << unresolved_summary << "] unused-native=["
+                           << unused_native_summary << "]");
+  REQUIRE(package_count > 0u);
+  REQUIRE(parsed_script_count > 0u);
+  REQUIRE(tag_count > 0u);
+  REQUIRE(command_counts.size() > 20u);
+}
+
+TEST_CASE("target language selection accepts one click and leaves after confirmation") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_ROOT_PFS to run this fixture test");
+  }
+
+  const auto unique =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  TemporaryGame writable{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-target-language-" + std::to_string(unique))};
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(writable.path);
+  REQUIRE(runtime.Open(std::filesystem::path(target).parent_path()));
+
+  const auto tick_until = [&](const auto& predicate, size_t frames) {
+    for (size_t frame = 0; frame < frames; ++frame) {
+      if (predicate()) return true;
+      if (!runtime.Tick(16)) return false;
+    }
+    return predicate();
+  };
+  const auto find_target = [&](const std::string& id)
+      -> std::optional<RuntimeUiTarget> {
+    const auto targets = runtime.click_targets();
+    const auto found =
+        std::find_if(targets.begin(), targets.end(),
+                     [&](const RuntimeUiTarget& item) { return item.id == id; });
+    return found != targets.end() ? std::optional<RuntimeUiTarget>(*found)
+                                  : std::nullopt;
+  };
+  const auto click = [&](const RuntimeUiTarget& target) {
+    const double x =
+        target.has_hit_point ? target.hit_x : target.left + target.width * 0.5;
+    const double y =
+        target.has_hit_point ? target.hit_y : target.top + target.height * 0.5;
+    RuntimeInput input;
+    input.pointer_id = 0;
+    input.x = x;
+    input.y = y;
+    input.button = 0;
+    input.type = RuntimeInputType::kPointerMove;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerDown;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerUp;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+  };
+  REQUIRE(tick_until(
+      [&] {
+        return runtime.debug_variable("g.language") == "0" &&
+               !runtime.transition_active() &&
+               runtime.debug_variable("g.language_all.size") != "0";
+      },
+      1200));
+
+  int64_t chinese_index = -1;
+  const int64_t language_count =
+      static_cast<int64_t>(std::strtoll(
+          runtime.debug_variable("g.language_all.size").c_str(), nullptr, 10));
+  for (int64_t index = 0; index < language_count; ++index) {
+    if (runtime.debug_variable("g.language_all." + std::to_string(index)) ==
+        "cn") {
+      chinese_index = index;
+      break;
+    }
+  }
+  REQUIRE(chinese_index >= 0);
+
+  const std::string chinese_button =
+      "200.10." + std::to_string(chinese_index) + ".2";
+  REQUIRE(tick_until([&] { return find_target(chinese_button).has_value(); },
+                     120));
+  const auto visible_bounds = [&]() {
+    std::array<int, 4> bounds{
+        static_cast<int>(runtime.width()), static_cast<int>(runtime.height()),
+        -1, -1};
+    const auto& frame = runtime.frame();
+    for (uint32_t y = 0; y < runtime.height(); ++y) {
+      for (uint32_t x = 0; x < runtime.width(); ++x) {
+        const size_t offset =
+            (static_cast<size_t>(y) * runtime.width() + x) * 4u;
+        if (frame[offset] == 0u && frame[offset + 1u] == 0u &&
+            frame[offset + 2u] == 0u) {
+          continue;
+        }
+        bounds[0] = std::min(bounds[0], static_cast<int>(x));
+        bounds[1] = std::min(bounds[1], static_cast<int>(y));
+        bounds[2] = std::max(bounds[2], static_cast<int>(x));
+        bounds[3] = std::max(bounds[3], static_cast<int>(y));
+      }
+    }
+    return bounds;
+  };
+  const auto language_idle_bounds = visible_bounds();
+  const RuntimeUiTarget language_target = *find_target(chinese_button);
+  RuntimeInput hover;
+  hover.pointer_id = 0;
+  hover.x = language_target.has_hit_point
+                ? language_target.hit_x
+                : language_target.left + language_target.width * 0.5;
+  hover.y = language_target.has_hit_point
+                ? language_target.hit_y
+                : language_target.top + language_target.height * 0.5;
+  hover.type = RuntimeInputType::kPointerMove;
+  runtime.SendInput(hover);
+  REQUIRE(runtime.Tick(16));
+  const auto language_hover_bounds = visible_bounds();
+  REQUIRE(std::abs((language_idle_bounds[2] - language_idle_bounds[0]) -
+                   (language_hover_bounds[2] - language_hover_bounds[0])) <=
+          2);
+  REQUIRE(std::abs((language_idle_bounds[3] - language_idle_bounds[1]) -
+                   (language_hover_bounds[3] - language_hover_bounds[1])) <=
+          2);
+  click(*find_target(chinese_button));
+
+  const std::string confirm_button = "1000.200.2";
+  const bool confirm_ready = tick_until(
+      [&] {
+        return !runtime.transition_active() &&
+               find_target(confirm_button).has_value();
+      },
+      300);
+  std::string target_ids;
+  for (const RuntimeUiTarget& item : runtime.click_targets()) {
+    if (!target_ids.empty()) target_ids += ",";
+    target_ids += item.id;
+  }
+  std::string stack_state;
+  for (const auto& frame : runtime.script_stack()) {
+    if (!stack_state.empty()) stack_state += " | ";
+    const auto field = [&](const char* name) {
+      const auto found = frame.fields.find(name);
+      return found != frame.fields.end() ? found->second.ToString()
+                                         : std::string();
+    };
+    stack_state += field("file") + "#" + field("label") + ":" + field("line");
+  }
+  INFO("last input: " << runtime.last_input_debug());
+  INFO("last script debug: " << runtime.last_script_debug_message());
+  INFO("t.language: " << runtime.debug_variable("t.language"));
+  INFO("t.button_data: " << runtime.debug_variable("t.button_data"));
+  INFO("click targets: " << target_ids);
+  INFO("script stack: " << stack_state);
+  REQUIRE(confirm_ready);
+  click(*find_target(confirm_button));
+
+  REQUIRE(tick_until(
+      [&] {
+        return runtime.debug_variable("g.language") == "cn" &&
+               !find_target(chinese_button).has_value();
+      },
+      600));
+  REQUIRE(runtime.debug_variable("t.yesno") == "1");
+
+  // Continue through the real title/New Game path. The first scenario input
+  // stop must remain stable without further input; a title click must not
+  // leak into automode, command skip, or the following @ command.
+  const std::string new_game_button = "100.1.2";
+  const bool title_ready = tick_until(
+      [&] {
+        return !runtime.transition_active() &&
+               find_target(new_game_button).has_value();
+      },
+      2400);
+  std::string title_target_ids;
+  for (const RuntimeUiTarget& item : runtime.click_targets()) {
+    if (!title_target_ids.empty()) title_target_ids += ",";
+    title_target_ids += item.id;
+  }
+  std::string title_stack_state;
+  for (const auto& frame : runtime.script_stack()) {
+    if (!title_stack_state.empty()) title_stack_state += " | ";
+    const auto field = [&](const char* name) {
+      const auto found = frame.fields.find(name);
+      return found != frame.fields.end() ? found->second.ToString()
+                                         : std::string();
+    };
+    title_stack_state += field("file") + "#" + field("label") + ":" +
+                         field("line") + "@" + field("index");
+  }
+  INFO("post-confirm script state: "
+       << static_cast<int>(runtime.script_state()));
+  INFO("post-confirm wait reason: " << runtime.script_wait_reason());
+  INFO("post-confirm last input: " << runtime.last_input_debug());
+  INFO("post-confirm last script debug: "
+       << runtime.last_script_debug_message());
+  INFO("post-confirm click targets: " << title_target_ids);
+  INFO("post-confirm script stack: " << title_stack_state);
+  REQUIRE(title_ready);
+  click(*find_target(new_game_button));
+
+  const auto scenario_waiting = [&] {
+    if (runtime.script_state() != ScriptRunState::kWaitingForInput) {
+      return false;
+    }
+    if (!runtime.script_wait_reasons().empty()) {
+      return false;
+    }
+    const auto frames = runtime.script_stack();
+    return std::any_of(frames.begin(), frames.end(), [](const auto& frame) {
+      const auto file = frame.fields.find("file");
+      return file != frame.fields.end() &&
+             file->second.ToString().rfind("scenario/", 0) == 0;
+    });
+  };
+  bool reached_scenario_wait = scenario_waiting();
+  for (size_t frame = 0; !reached_scenario_wait && frame < 180; ++frame) {
+    if (!runtime.Tick(1000)) break;
+    reached_scenario_wait = scenario_waiting();
+  }
+  std::string scenario_stack_state;
+  for (const auto& frame : runtime.script_stack()) {
+    if (!scenario_stack_state.empty()) scenario_stack_state += " | ";
+    const auto field = [&](const char* name) {
+      const auto found = frame.fields.find(name);
+      return found != frame.fields.end() ? found->second.ToString()
+                                         : std::string();
+    };
+    scenario_stack_state += field("file") + "#" + field("label") + ":" +
+                            field("line") + "@" + field("index");
+  }
+  INFO("script state: " << static_cast<int>(runtime.script_state()));
+  INFO("wait reason: " << runtime.script_wait_reason());
+  std::string detailed_wait_reasons;
+  for (const auto& reason : runtime.script_wait_reasons()) {
+    if (!detailed_wait_reasons.empty()) detailed_wait_reasons += ",";
+    detailed_wait_reasons += reason.first + "=" + reason.second.ToString();
+  }
+  std::string recent_trace;
+  const auto trace = runtime.command_trace();
+  const size_t trace_begin = trace.size() > 24 ? trace.size() - 24 : 0;
+  for (size_t index = trace_begin; index < trace.size(); ++index) {
+    if (!recent_trace.empty()) recent_trace += " | ";
+    recent_trace += trace[index];
+  }
+  INFO("detailed wait reasons: " << detailed_wait_reasons);
+  INFO("recent command trace: " << recent_trace);
+  INFO("new game input: " << runtime.last_input_debug());
+  INFO("scenario stack: " << scenario_stack_state);
+  INFO("automode: " << runtime.debug_variable("s.status.automode"));
+  INFO("command skip: " << runtime.debug_variable("s.status.commandskip"));
+  INFO("control skip: " << runtime.debug_variable("s.status.controlskip"));
+  INFO("scenario skip: " << runtime.debug_variable("t.sceneskip"));
+  INFO("last script debug: " << runtime.last_script_debug_message());
+  REQUIRE(reached_scenario_wait);
+  REQUIRE(runtime.debug_variable("s.status.automode") == "0");
+  REQUIRE(runtime.debug_variable("s.status.commandskip") == "0");
+  REQUIRE(runtime.debug_variable("s.status.controlskip") == "0");
+  REQUIRE(runtime.debug_variable("t.sceneskip") == "0");
+
+  const auto waiting_stack = runtime.script_stack();
+  REQUIRE_FALSE(waiting_stack.empty());
+  const auto waiting_file = waiting_stack.back().fields.at("file").ToString();
+  const auto waiting_index = waiting_stack.back().fields.at("index").ToString();
+  // Cover more than the title's former 10-second click-wait deadline without
+  // paying for 600 full 1920x1080 software composites.
+  for (size_t frame = 0; frame < 11; ++frame) {
+    REQUIRE(runtime.Tick(1000));
+  }
+  const auto stable_stack = runtime.script_stack();
+  REQUIRE(runtime.script_state() == ScriptRunState::kWaitingForInput);
+  REQUIRE_FALSE(stable_stack.empty());
+  REQUIRE(stable_stack.back().fields.at("file").ToString() == waiting_file);
+  REQUIRE(stable_stack.back().fields.at("index").ToString() == waiting_index);
+
+  if (const char* dump = std::getenv("AETHER_ARTEMIS_TEST_FRAME_RGBA");
+      dump != nullptr && dump[0] != '\0') {
+    WriteBinaryFile(dump, runtime.frame());
+  }
+  const auto click_dialogue = [&] {
+    RuntimeInput input;
+    input.pointer_id = 0;
+    input.x = 960;
+    input.y = 900;
+    input.button = 0;
+    input.type = RuntimeInputType::kPointerMove;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerDown;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerUp;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+  };
+  for (size_t click_index = 1; click_index <= 8; ++click_index) {
+    click_dialogue();
+    for (size_t frame = 0; frame < 30; ++frame) {
+      REQUIRE(runtime.Tick(16));
+    }
+    if (click_index == 4 || click_index == 8) {
+      REQUIRE(runtime.debug_variable("sysbtn_exist.2") == "1");
+      REQUIRE(runtime.debug_variable("sysbtn_exist.11") == "1");
+      const auto layers = runtime.layer_ids();
+      REQUIRE(std::find(layers.begin(), layers.end(), "110.2") !=
+              layers.end());
+      REQUIRE(std::find(layers.begin(), layers.end(), "110.11") !=
+              layers.end());
+    }
+  }
+
+  // Exercise the target's complete manual-save path: open the message-window
+  // submenu, enter Save, choose the first writable slot, accept the native
+  // confirmation dialog, and require both state and thumbnail files to land
+  // below the configured save directory.
+  REQUIRE(tick_until([&] { return find_target("110.2.2").has_value(); }, 120));
+  click(*find_target("110.2.2"));
+  REQUIRE(tick_until(
+      [&] {
+        return !runtime.transition_active() &&
+               find_target("110.7.2").has_value();
+      },
+      240));
+  click(*find_target("110.7.2"));
+
+  std::optional<RuntimeUiTarget> save_slot;
+  REQUIRE(tick_until(
+      [&] {
+        if (runtime.transition_active() ||
+            runtime.script_state() != ScriptRunState::kStopped) {
+          return false;
+        }
+        for (const RuntimeUiTarget& target : runtime.click_targets()) {
+          if (target.id.rfind("100.slot.", 0) == 0) {
+            save_slot = target;
+            return true;
+          }
+        }
+        return false;
+      },
+      1200));
+  REQUIRE(save_slot.has_value());
+  const std::string save_eventfilter_before =
+      runtime.debug_variable("t.eventfilter");
+  const std::string save_framefilter_before =
+      runtime.debug_variable("g_framefilter");
+  INFO("save eventfilter before slot click: " << save_eventfilter_before);
+  INFO("save framefilter before slot click: " << save_framefilter_before);
+  REQUIRE(save_eventfilter_before == "0");
+
+  std::string save_path = runtime.debug_variable("s.savepath");
+  std::replace(save_path.begin(), save_path.end(), '\\', '/');
+  const std::string save_prefix =
+      runtime.debug_variable("g.savedata.prefix") + "save_";
+  bool found_manual_state = false;
+  bool found_manual_thumbnail = false;
+  std::string manual_state_filename;
+  const auto scan_manual_save = [&] {
+    const std::filesystem::path directory = writable.path / save_path;
+    std::error_code error;
+    if (!std::filesystem::is_directory(directory, error)) return false;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(directory, error)) {
+      const std::string filename = entry.path().filename().string();
+      if (filename.rfind(save_prefix, 0) != 0) continue;
+      if (entry.path().extension() == ".dat") {
+        found_manual_state = true;
+        manual_state_filename = filename;
+      }
+      if (entry.path().extension() == ".png") found_manual_thumbnail = true;
+    }
+    return found_manual_state && found_manual_thumbnail;
+  };
+  click(*save_slot);
+
+  // The target ships with g.save_skipdialog=1, so an empty slot normally
+  // writes immediately.  An existing slot can still enter the native
+  // confirmation dialog depending on the user's overwrite preference.
+  const bool save_started = tick_until(
+      [&] {
+        return scan_manual_save() ||
+               (!runtime.transition_active() &&
+                find_target("1000.200.2").has_value());
+      },
+      300);
+  std::string save_target_ids;
+  for (const RuntimeUiTarget& item : runtime.click_targets()) {
+    if (!save_target_ids.empty()) save_target_ids += ",";
+    save_target_ids += item.id;
+  }
+  std::string save_stack_state;
+  for (const auto& frame : runtime.script_stack()) {
+    if (!save_stack_state.empty()) save_stack_state += " | ";
+    const auto field = [&](const char* name) {
+      const auto found = frame.fields.find(name);
+      return found != frame.fields.end() ? found->second.ToString()
+                                         : std::string();
+    };
+    save_stack_state += field("file") + "#" + field("label") + ":" +
+                        field("line") + "@" + field("index");
+  }
+  std::string save_trace;
+  const auto save_commands = runtime.command_trace();
+  const size_t save_trace_begin =
+      save_commands.size() > 60 ? save_commands.size() - 60 : 0;
+  for (size_t index = save_trace_begin; index < save_commands.size(); ++index) {
+    if (!save_trace.empty()) save_trace += " | ";
+    save_trace += save_commands[index];
+  }
+  INFO("save input: " << runtime.last_input_debug());
+  INFO("save error: " << runtime.last_error());
+  INFO("save script state: " << static_cast<int>(runtime.script_state()));
+  INFO("save wait reason: " << runtime.script_wait_reason());
+  INFO("save savenum: " << runtime.debug_variable("savenum"));
+  INFO("save t.saveslot: " << runtime.debug_variable("t.saveslot"));
+  INFO("save t.yesno: " << runtime.debug_variable("t.yesno"));
+  INFO("save t.button_data: " << runtime.debug_variable("t.button_data"));
+  INFO("save status: " << runtime.debug_variable("status"));
+  INFO("save eventfilter after slot click: "
+       << runtime.debug_variable("t.eventfilter"));
+  INFO("save framefilter after slot click: "
+       << runtime.debug_variable("g_framefilter"));
+  INFO("save last script debug: " << runtime.last_script_debug_message());
+  INFO("save click targets: " << save_target_ids);
+  INFO("save stack: " << save_stack_state);
+  INFO("save trace: " << save_trace);
+  REQUIRE(save_started);
+  if (const auto confirmation = find_target("1000.200.2");
+      confirmation.has_value()) {
+    click(*confirmation);
+  }
+  REQUIRE(tick_until(
+      [&] { return scan_manual_save(); },
+      1200));
+  REQUIRE(found_manual_state);
+  REQUIRE(found_manual_thumbnail);
+  REQUIRE_FALSE(manual_state_filename.empty());
+
+  // Loading a manual save invokes the target's onLoad hook, which places an
+  // opaque loadmask over the restored stage until save.iet resumes from the
+  // serialized caret. Require that the restored command queue/stack reaches
+  // the load branch, removes the mask, and presents the saved scene again.
+  RuntimeTag load;
+  load.name = "load";
+  load.attributes["file"] = Value(manual_state_filename);
+  std::string load_error;
+  REQUIRE(runtime.Execute(load, nullptr, &load_error));
+  INFO("load error: " << load_error);
+  const auto has_visible_scene_pixel = [&] {
+    const auto& frame = runtime.frame();
+    for (size_t offset = 0; offset + 3u < frame.size(); offset += 4u) {
+      if (frame[offset] != 0u || frame[offset + 1u] != 0u ||
+          frame[offset + 2u] != 0u) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto load_ready = [&] {
+    const auto layers = runtime.layer_ids();
+    return !runtime.transition_active() &&
+           std::find(layers.begin(), layers.end(), "loadmask") ==
+               layers.end() &&
+           has_visible_scene_pixel();
+  };
+  bool load_completed = load_ready();
+  for (size_t frame = 0; !load_completed && frame < 60; ++frame) {
+    REQUIRE(runtime.Tick(1000));
+    load_completed = load_ready();
+  }
+  std::string load_stack_state;
+  for (const auto& frame : runtime.script_stack()) {
+    if (!load_stack_state.empty()) load_stack_state += " | ";
+    const auto field = [&](const char* name) {
+      const auto found = frame.fields.find(name);
+      return found != frame.fields.end() ? found->second.ToString()
+                                         : std::string();
+    };
+    load_stack_state += field("file") + "#" + field("label") + ":" +
+                        field("line") + "@" + field("index");
+  }
+  std::string load_target_ids;
+  for (const RuntimeUiTarget& item : runtime.click_targets()) {
+    if (!load_target_ids.empty()) load_target_ids += ",";
+    load_target_ids += item.id;
+  }
+  INFO("load script state: " << static_cast<int>(runtime.script_state()));
+  INFO("load wait reason: " << runtime.script_wait_reason());
+  INFO("load t.saveslot: " << runtime.debug_variable("t.saveslot"));
+  INFO("load last script debug: " << runtime.last_script_debug_message());
+  INFO("load stack: " << load_stack_state);
+  INFO("load click targets: " << load_target_ids);
+  REQUIRE(load_completed);
+}
+
+TEST_CASE("target save overwrite dialog accepts its native open title") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_ROOT_PFS to run this fixture test");
+  }
+
+  ArtemisVfs vfs;
+  PfError storage_error;
+  REQUIRE(vfs.Mount(std::filesystem::path(target).parent_path(), {},
+                    &storage_error));
+  RecordingCommandSink sink;
+  ArtemisScriptEngine engine(&vfs, &sink);
+  engine.variables().Set("g.language", Value("cn"));
+  engine.variables().Set("savenum", Value(int64_t{2}));
+
+  ScriptEngineError script_error;
+  REQUIRE(engine.Start("system/dialog.iet", "セーブ上書きダイアログ",
+                       &script_error));
+  const ScriptRunState state = engine.Step(100, &script_error);
+  INFO(script_error.file << ":" << script_error.line << ": "
+                         << script_error.message);
+  REQUIRE(state != ScriptRunState::kError);
+
+  const auto dialog = std::find_if(
+      sink.commands.begin(), sink.commands.end(), [](const RuntimeTag& tag) {
+        return tag.name == "lydialog";
+      });
+  REQUIRE(dialog != sink.commands.end());
+  REQUIRE(dialog->attributes.at("title").ToString() == "SAVE : ");
+  REQUIRE(dialog->attributes.at("message").ToString() == "是否覆盖？");
+}
+
+TEST_CASE("NUKITASHI loaded route stays responsive through 20 clicks") {
+  const char* target =
+      std::getenv("AETHER_ARTEMIS_TEST_NUKITASHI_ROOT_PFS");
+  const char* savedata_root =
+      std::getenv("AETHER_ARTEMIS_TEST_NUKITASHI_SAVEDATA_ROOT");
+  const char* save_file =
+      std::getenv("AETHER_ARTEMIS_TEST_NUKITASHI_SAVE_FILE");
+  if (target == nullptr || target[0] == '\0' || savedata_root == nullptr ||
+      savedata_root[0] == '\0' || save_file == nullptr ||
+      save_file[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_NUKITASHI_ROOT_PFS, AETHER_ARTEMIS_TEST_NUKITASHI_SAVEDATA_ROOT, AETHER_ARTEMIS_TEST_NUKITASHI_SAVE_FILE to run this fixture test");
+  }
+
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(savedata_root);
+  REQUIRE(runtime.Open(std::filesystem::path(target).parent_path()));
+  for (size_t frame = 0;
+       frame < 120 && runtime.debug_lua_variable("game.soundext") == "0";
+       ++frame) {
+    REQUIRE(runtime.Tick(100));
+  }
+  REQUIRE(runtime.debug_lua_variable("game.soundext") != "0");
+
+  RuntimeTag load;
+  load.name = "load";
+  load.attributes["file"] = Value(save_file);
+  std::string error;
+  REQUIRE(runtime.Execute(load, nullptr, &error));
+  INFO(error);
+  for (size_t frame = 0;
+       frame < 120 &&
+       runtime.script_state() != ScriptRunState::kWaitingForInput;
+       ++frame) {
+    REQUIRE(runtime.Tick(100));
+  }
+  REQUIRE(runtime.script_state() == ScriptRunState::kWaitingForInput);
+
+  const auto click = [&](double x, double y) {
+    RuntimeInput input;
+    input.pointer_id = 0;
+    input.x = x;
+    input.y = y;
+    input.button = 0;
+    input.type = RuntimeInputType::kPointerMove;
+    runtime.SendInput(input);
+    if (!runtime.Tick(16)) return false;
+    input.type = RuntimeInputType::kPointerDown;
+    runtime.SendInput(input);
+    if (!runtime.Tick(16)) return false;
+    input.type = RuntimeInputType::kPointerUp;
+    runtime.SendInput(input);
+    return runtime.Tick(16);
+  };
+  const auto stream_start = std::chrono::steady_clock::now();
+  constexpr size_t kClickCount = 20;
+  const std::string initial_position =
+      runtime.debug_lua_variable("scr.ip.file") + "#" +
+      runtime.debug_lua_variable("scr.ip.block");
+  REQUIRE(initial_position != "#");
+  bool scenario_progressed = false;
+  for (size_t index = 0; index < kClickCount; ++index) {
+    REQUIRE(click(runtime.width() * 0.5, runtime.height() * 0.72));
+    const std::string current_position =
+        runtime.debug_lua_variable("scr.ip.file") + "#" +
+        runtime.debug_lua_variable("scr.ip.block");
+    scenario_progressed = scenario_progressed ||
+                          current_position != initial_position;
+  }
+  const auto stream_elapsed = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - stream_start);
+  const double measured_fps =
+      static_cast<double>(kClickCount * 3u) / stream_elapsed.count();
+  std::cout << "nukitashi_loaded_click_stream_fps=" << measured_fps
+            << " elapsed_ms=" << stream_elapsed.count() * 1000.0 << '\n';
+  INFO(runtime.last_error());
+  REQUIRE(runtime.script_state() != ScriptRunState::kError);
+  REQUIRE(scenario_progressed);
+  REQUIRE(std::any_of(
+      runtime.frame().begin(), runtime.frame().end(),
+      [](uint8_t channel) { return channel != 0u; }));
+}
+
+TEST_CASE("宿星3 first save advances through ten dialogue clicks") {
+  const char* target =
+      std::getenv("AETHER_ARTEMIS_TEST_SHUKUSEI3_ROOT_PFS");
+  const char* savedata_root =
+      std::getenv("AETHER_ARTEMIS_TEST_SHUKUSEI3_SAVEDATA_ROOT");
+  const char* save_file =
+      std::getenv("AETHER_ARTEMIS_TEST_SHUKUSEI3_SAVE_FILE");
+  if (target == nullptr || target[0] == '\0' ||
+      savedata_root == nullptr || savedata_root[0] == '\0' ||
+      save_file == nullptr || save_file[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_SHUKUSEI3_ROOT_PFS, AETHER_ARTEMIS_TEST_SHUKUSEI3_SAVEDATA_ROOT, AETHER_ARTEMIS_TEST_SHUKUSEI3_SAVE_FILE to run this fixture test");
+  }
+
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(savedata_root);
+  REQUIRE(runtime.Open(std::filesystem::path(target).parent_path()));
+  for (size_t frame = 0;
+       frame < 240 && runtime.debug_lua_variable("game.soundext") == "0";
+       ++frame) {
+    REQUIRE(runtime.Tick(100));
+  }
+  REQUIRE(runtime.debug_lua_variable("game.soundext") != "0");
+
+  RuntimeTag load;
+  load.name = "load";
+  load.attributes["file"] = Value(save_file);
+  std::string error;
+  REQUIRE(runtime.Execute(load, nullptr, &error));
+  INFO(error);
+  for (size_t frame = 0;
+       frame < 240 &&
+       (runtime.transition_active() ||
+        runtime.script_state() != ScriptRunState::kWaitingForInput);
+       ++frame) {
+    REQUIRE(runtime.Tick(100));
+  }
+  REQUIRE(runtime.script_state() == ScriptRunState::kWaitingForInput);
+
+  const auto click = [&](double x, double y) {
+    RuntimeInput input;
+    input.pointer_id = 0;
+    input.x = x;
+    input.y = y;
+    input.button = 0;
+    input.type = RuntimeInputType::kPointerMove;
+    runtime.SendInput(input);
+    if (!runtime.Tick(16)) return false;
+    input.type = RuntimeInputType::kPointerDown;
+    runtime.SendInput(input);
+    if (!runtime.Tick(16)) return false;
+    input.type = RuntimeInputType::kPointerUp;
+    runtime.SendInput(input);
+    return runtime.Tick(16);
+  };
+  const auto position = [&] {
+    return runtime.debug_lua_variable("scr.ip.file") + "#" +
+           runtime.debug_lua_variable("scr.ip.block") + "@" +
+           runtime.debug_lua_variable("scr.ip.count");
+  };
+
+  const std::string initial = position();
+  for (size_t index = 0; index < 10; ++index) {
+    REQUIRE(click(runtime.width() * 0.5, runtime.height() * 0.72));
+  }
+  // The first tap starts a synchronous CG load; the remaining taps arrive
+  // while that barrier is active. They must be replayed in order once the
+  // image is ready instead of leaving the scenario parked at the load caret.
+  for (size_t frame = 0;
+       frame < 600 &&
+       (runtime.debug_deferred_surface_input_count() != 0u ||
+        runtime.transition_active() ||
+        runtime.script_state() != ScriptRunState::kWaitingForInput);
+       ++frame) {
+    REQUIRE(runtime.Tick(16));
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+  }
+  REQUIRE(runtime.script_state() != ScriptRunState::kError);
+  REQUIRE(runtime.debug_deferred_surface_input_count() == 0u);
+  REQUIRE(runtime.script_state() == ScriptRunState::kWaitingForInput);
+  REQUIRE(position() != initial);
+}
+
+TEST_CASE("target title continue resumes the latest Lua save") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_ROOT_PFS");
+  const char* savedata_root =
+      std::getenv("AETHER_ARTEMIS_TEST_SAVEDATA_ROOT");
+  if (target == nullptr || target[0] == '\0' || savedata_root == nullptr ||
+      savedata_root[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_ROOT_PFS, AETHER_ARTEMIS_TEST_SAVEDATA_ROOT to run this fixture test");
+  }
+
+  const auto unique =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  TemporaryGame writable{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-target-continue-" + std::to_string(unique))};
+  const std::filesystem::path copied_save_root =
+      writable.path / std::filesystem::path(savedata_root).filename();
+  std::filesystem::create_directories(copied_save_root);
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(savedata_root)) {
+    if (!entry.is_regular_file()) continue;
+    const std::filesystem::path relative =
+        std::filesystem::relative(entry.path(), savedata_root);
+    const std::filesystem::path destination = copied_save_root / relative;
+    std::filesystem::create_directories(destination.parent_path());
+    std::filesystem::copy_file(entry.path(), destination,
+                               std::filesystem::copy_options::overwrite_existing);
+  }
+
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(writable.path);
+  REQUIRE(runtime.Open(std::filesystem::path(target).parent_path()));
+
+  const auto find_target = [&](const std::string& id)
+      -> std::optional<RuntimeUiTarget> {
+    const auto targets = runtime.click_targets();
+    const auto found =
+        std::find_if(targets.begin(), targets.end(),
+                     [&](const RuntimeUiTarget& item) { return item.id == id; });
+    return found != targets.end() ? std::optional<RuntimeUiTarget>(*found)
+                                  : std::nullopt;
+  };
+  std::string continue_id;
+  for (size_t frame = 0; frame < 5000; ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  const bool title_ready = runtime.debug_lua_variable("btn.name") == "ttl1" &&
+                           !runtime.transition_active() &&
+                           !runtime.click_targets().empty();
+  std::string title_target_ids;
+  for (const RuntimeUiTarget& item : runtime.click_targets()) {
+    if (!title_target_ids.empty()) title_target_ids += ",";
+    title_target_ids += item.id;
+  }
+  INFO("title Lua button set: " << runtime.debug_lua_variable("btn.name"));
+  INFO("title targets: " << title_target_ids);
+  INFO("continue slot: "
+       << runtime.debug_lua_variable("sys.saveslot.cont"));
+  INFO("physical save path: " << runtime.debug_variable("s.savepath"));
+  REQUIRE(title_ready);
+
+  std::string hover_trace;
+  for (const RuntimeUiTarget& target_item : runtime.click_targets()) {
+    RuntimeInput hover;
+    hover.pointer_id = 0;
+    hover.x = target_item.has_hit_point
+                  ? target_item.hit_x
+                  : target_item.left + target_item.width * 0.5;
+    hover.y = target_item.has_hit_point
+                  ? target_item.hit_y
+                  : target_item.top + target_item.height * 0.5;
+    hover.type = RuntimeInputType::kPointerMove;
+    runtime.SendInput(hover);
+    std::string cursor;
+    for (size_t frame = 0; frame < 4; ++frame) {
+      REQUIRE(runtime.Tick(16));
+      cursor = runtime.debug_lua_variable("btn.cursor");
+      if (cursor != "0" && cursor != "nil") break;
+    }
+    if (!hover_trace.empty()) hover_trace += " | ";
+    hover_trace += target_item.id + "=>" + cursor;
+    if (cursor == "bt_cont") {
+      continue_id = target_item.id;
+      break;
+    }
+  }
+  INFO("title hover trace: " << hover_trace);
+  INFO("continue target id: " << continue_id);
+  REQUIRE_FALSE(continue_id.empty());
+
+  const RuntimeUiTarget continue_target = *find_target(continue_id);
+  const double x = continue_target.has_hit_point
+                       ? continue_target.hit_x
+                       : continue_target.left + continue_target.width * 0.5;
+  const double y = continue_target.has_hit_point
+                       ? continue_target.hit_y
+                       : continue_target.top + continue_target.height * 0.5;
+  RuntimeInput input;
+  input.pointer_id = 0;
+  input.x = x;
+  input.y = y;
+  input.button = 0;
+  input.type = RuntimeInputType::kPointerMove;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  input.type = RuntimeInputType::kPointerDown;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  input.type = RuntimeInputType::kPointerUp;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(16));
+  const std::string continue_slot =
+      runtime.debug_lua_variable("sys.saveslot.cont");
+  bool resumed = false;
+  for (size_t frame = 0; frame < 2000; ++frame) {
+    const auto targets = runtime.click_targets();
+    resumed = !runtime.transition_active() &&
+              std::none_of(targets.begin(), targets.end(),
+                           [&](const RuntimeUiTarget& item) {
+                             return item.id == continue_id;
+                           }) &&
+              runtime.debug_lua_variable("scr.ip.file") != "brandlogo" &&
+              runtime.debug_lua_variable("scr.ip.block") != "block_00000";
+    if (resumed) break;
+    REQUIRE(runtime.Tick(16));
+    if (runtime.script_wait_reason().rfind("sound:", 0) == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  INFO("continue runtime error: " << runtime.last_error());
+  INFO("continue script debug: " << runtime.last_script_debug_message());
+  INFO("resumed file: " << runtime.debug_lua_variable("scr.ip.file"));
+  INFO("resumed block: " << runtime.debug_lua_variable("scr.ip.block"));
+  REQUIRE(resumed);
+  REQUIRE(runtime.debug_lua_variable("sys.saveslot.cont") == continue_slot);
+  REQUIRE(runtime.script_state() != ScriptRunState::kError);
+
+  // The pointer release that selects Continue is consumed by the title UI.
+  // Loading replaces the scenario and input graph, so that release (and any
+  // title-side synthetic decide it scheduled) must not leak into the restored
+  // input wait or turn the resumed game into skip/auto progression.
+  REQUIRE(runtime.script_state() == ScriptRunState::kWaitingForInput);
+  REQUIRE(runtime.script_wait_reason() == "input");
+  REQUIRE(runtime.debug_lua_variable("s.status.commandskip") == "0");
+  REQUIRE(runtime.debug_lua_variable("s.status.controlskip") == "0");
+  REQUIRE(runtime.debug_lua_variable("s.status.automode") == "0");
+  REQUIRE(runtime.debug_lua_variable("t.sceneskip") == "0");
+  REQUIRE(runtime.debug_variable("s.status.commandskip") == "0");
+  REQUIRE(runtime.debug_variable("s.status.controlskip") == "0");
+  const std::string stable_file =
+      runtime.debug_lua_variable("scr.ip.file");
+  const std::string stable_block =
+      runtime.debug_lua_variable("scr.ip.block");
+  for (size_t frame = 0; frame < 180; ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  REQUIRE(runtime.script_state() == ScriptRunState::kWaitingForInput);
+  REQUIRE(runtime.script_wait_reason() == "input");
+  REQUIRE(runtime.debug_lua_variable("scr.ip.file") == stable_file);
+  REQUIRE(runtime.debug_lua_variable("scr.ip.block") == stable_block);
+}
+
+TEST_CASE("target saved game restores its BGM") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_ROOT_PFS");
+  const char* savedata_root =
+      std::getenv("AETHER_ARTEMIS_TEST_SAVEDATA_ROOT");
+  const char* save_file = std::getenv("AETHER_ARTEMIS_TEST_SAVE_FILE");
+  if (target == nullptr || target[0] == '\0' || savedata_root == nullptr ||
+      savedata_root[0] == '\0' || save_file == nullptr ||
+      save_file[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_ROOT_PFS, AETHER_ARTEMIS_TEST_SAVEDATA_ROOT, AETHER_ARTEMIS_TEST_SAVE_FILE to run this fixture test");
+  }
+
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(savedata_root);
+  REQUIRE(runtime.Open(std::filesystem::path(target).parent_path()));
+  for (size_t frame = 0;
+       frame < 120 && runtime.debug_lua_variable("game.soundext") == "0";
+       ++frame) {
+    REQUIRE(runtime.Tick(100));
+  }
+  RuntimeTag load;
+  load.name = "load";
+  load.attributes["file"] = Value(save_file);
+  std::string error;
+  REQUIRE(runtime.Execute(load, nullptr, &error));
+  INFO(error);
+
+  const std::string saved_bgm_file =
+      runtime.debug_lua_variable("scr.bgm.file");
+  INFO("saved BGM name: " << runtime.debug_lua_variable("scr.bgm.name"));
+  INFO("saved BGM file: " << saved_bgm_file);
+  INFO("saved BGM loop: " << runtime.debug_lua_variable("scr.bgm.loop"));
+  INFO("saved BGM volume: " << runtime.debug_lua_variable("scr.bgm.vol"));
+  REQUIRE_FALSE(saved_bgm_file.empty());
+  REQUIRE(saved_bgm_file != "nil");
+  VariableStore variables;
+  RuntimeTag query;
+  query.name = "var";
+  query.attributes["system"] = Value("get_sound_info");
+  query.attributes["name"] = Value("g.bgm");
+  query.attributes["id"] = Value("bgm");
+  REQUIRE(runtime.Execute(query, &variables, &error));
+  REQUIRE(variables.Get("g.bgm.playing").ToString() == "1");
+  auto sounds = runtime.debug_sound_info("bgm");
+  REQUIRE(sounds.size() == 1u);
+  INFO("loaded BGM stream: " << sounds.front().current_file);
+  INFO("loaded BGM loop stream: " << sounds.front().loop_file);
+  if (saved_bgm_file.size() >= 2u &&
+      saved_bgm_file.compare(saved_bgm_file.size() - 2u, 2u, "_a") == 0) {
+    REQUIRE_FALSE(sounds.front().loop_file.empty());
+    REQUIRE(sounds.front().loop_file.find("_b.") != std::string::npos);
+  }
+
+  const char* realtime =
+      std::getenv("AETHER_ARTEMIS_TEST_REALTIME_SPLIT_BGM");
+  if (realtime != nullptr && realtime[0] != '\0' &&
+      !sounds.front().loop_file.empty()) {
+    for (size_t elapsed_ms = 100; elapsed_ms <= 8000; elapsed_ms += 100) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      REQUIRE(runtime.Tick(100));
+    }
+    sounds = runtime.debug_sound_info("bgm");
+    REQUIRE(sounds.size() == 1u);
+    REQUIRE(sounds.front().current_file == sounds.front().loop_file);
+  }
+
+  const char* rapid_advance =
+      std::getenv("AETHER_ARTEMIS_TEST_RAPID_ADVANCE_CLICKS");
+  if (rapid_advance != nullptr && rapid_advance[0] != '\0') {
+    for (size_t frame = 0;
+         frame < 240 &&
+         (runtime.transition_active() ||
+          runtime.script_state() != ScriptRunState::kWaitingForInput);
+         ++frame) {
+      REQUIRE(runtime.Tick(16));
+    }
+    const std::string starting_block =
+        runtime.debug_lua_variable("scr.ip.block");
+    RuntimeInput input;
+    input.pointer_id = 0;
+    input.x = runtime.width() * 0.5;
+    input.y = runtime.height() * 0.5;
+    input.button = 0;
+    size_t maximum_deferred_inputs = 0;
+    for (size_t click = 0; click < 10; ++click) {
+      input.type = RuntimeInputType::kPointerDown;
+      runtime.SendInput(input);
+      REQUIRE(runtime.Tick(16));
+      input.type = RuntimeInputType::kPointerUp;
+      runtime.SendInput(input);
+      REQUIRE(runtime.Tick(16));
+      maximum_deferred_inputs =
+          std::max(maximum_deferred_inputs,
+                   runtime.debug_deferred_surface_input_count());
+    }
+
+    const auto replay_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((runtime.debug_lua_variable("scr.ip.block") == starting_block ||
+            runtime.debug_deferred_surface_input_count() != 0u ||
+            runtime.script_wait_reason() == "surface") &&
+           std::chrono::steady_clock::now() < replay_deadline) {
+      REQUIRE(runtime.Tick(16));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    INFO("rapid advance started at " << starting_block << ", finished at "
+                                      << runtime.debug_lua_variable("scr.ip.block")
+                                      << ", maximum deferred input edges "
+                                      << maximum_deferred_inputs);
+    REQUIRE(runtime.debug_deferred_surface_input_count() == 0u);
+    REQUIRE(runtime.script_wait_reason() != "surface");
+    REQUIRE(runtime.debug_lua_variable("scr.ip.block") != starting_block);
+  }
+}
+
+TEST_CASE("target saved game resumes past its load mask") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_ROOT_PFS");
+  const char* savedata_root =
+      std::getenv("AETHER_ARTEMIS_TEST_SAVEDATA_ROOT");
+  const char* save_file = std::getenv("AETHER_ARTEMIS_TEST_SAVE_FILE");
+  if (target == nullptr || target[0] == '\0' || savedata_root == nullptr ||
+      savedata_root[0] == '\0' || save_file == nullptr ||
+      save_file[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_ROOT_PFS, AETHER_ARTEMIS_TEST_SAVEDATA_ROOT, AETHER_ARTEMIS_TEST_SAVE_FILE to run this fixture test");
+  }
+
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(savedata_root);
+  REQUIRE(runtime.Open(std::filesystem::path(target).parent_path()));
+  for (size_t frame = 0;
+       frame < 120 && runtime.debug_lua_variable("game.soundext") == "0";
+       ++frame) {
+    REQUIRE(runtime.Tick(100));
+  }
+  REQUIRE(runtime.debug_lua_variable("game.soundext") != "0");
+  std::filesystem::path physical_save;
+  for (const auto& entry :
+       std::filesystem::recursive_directory_iterator(savedata_root)) {
+    if (entry.is_regular_file() &&
+        entry.path().filename() == std::filesystem::path(save_file)) {
+      physical_save = entry.path();
+      break;
+    }
+  }
+  REQUIRE_FALSE(physical_save.empty());
+  std::ifstream save_input(physical_save, std::ios::binary);
+  std::vector<uint8_t> save_bytes(
+      (std::istreambuf_iterator<char>(save_input)),
+      std::istreambuf_iterator<char>());
+  ArtemisStateSnapshot saved_snapshot;
+  std::string snapshot_error;
+  REQUIRE(ArtemisStateCodec::Decode(save_bytes.data(), save_bytes.size(),
+                                    &saved_snapshot, &snapshot_error));
+  const auto inspect_pluto = [](const std::string& bytes,
+                                const std::string& expression) {
+    TestLuaHost host;
+    LuaRuntime lua(&host);
+    LuaError lua_error;
+    const std::string source =
+        "function inspectSavedTable(e, p)\n"
+        "  local value = pluto.unpersist({}, p.bytes)\n"
+        "  if not value then return '<nil>' end\n"
+        "  return " +
+        expression + "\nend\n";
+    if (!lua.Execute("inspect_saved_table", source, &lua_error)) {
+      return std::string("<lua-error:") + lua_error.message + ">";
+    }
+    Value result;
+    if (!lua.Call("inspectSavedTable", {{"bytes", Value(bytes)}}, &result,
+                  &lua_error)) {
+      return std::string("<call-error:") + lua_error.message + ">";
+    }
+    return result.ToString();
+  };
+  const auto global_blob = runtime.debug_variable("g.script");
+  INFO("saved snapshot state: " << saved_snapshot.script_state);
+  INFO("saved snapshot frames: " << saved_snapshot.script_frames.size());
+  INFO("saved snapshot journal: " << saved_snapshot.runtime_journal.size());
+  std::map<std::string, size_t> saved_command_counts;
+  for (const RuntimeTag& command : saved_snapshot.runtime_journal) {
+    ++saved_command_counts[command.name];
+  }
+  std::string saved_command_count_summary;
+  for (const auto& [name, count] : saved_command_counts) {
+    if (!saved_command_count_summary.empty()) {
+      saved_command_count_summary += " | ";
+    }
+    saved_command_count_summary += name + "=" + std::to_string(count);
+  }
+  INFO("saved command counts: " << saved_command_count_summary);
+  std::string saved_frame_summary;
+  for (size_t index = 0; index < saved_snapshot.script_frames.size(); ++index) {
+    const auto& frame = saved_snapshot.script_frames[index];
+    if (!saved_frame_summary.empty()) saved_frame_summary += " | ";
+    saved_frame_summary +=
+        std::to_string(index) + ":" + frame.file + "@" +
+        std::to_string(frame.node) + " branch=" +
+        std::to_string(frame.branch_entry) + " event=" +
+        std::to_string(frame.event_frame) + " resume=" +
+        std::to_string(frame.event_resume_state);
+  }
+  INFO("saved frame detail: " << saved_frame_summary);
+  INFO("saved g.script bytes: " << global_blob.size());
+  INFO("saved g.script name: "
+       << inspect_pluto(global_blob,
+                        "tostring(value.myname or '<missing>')"));
+  const auto saved_name_variable =
+      saved_snapshot.persistent_variables.find("myname");
+  INFO("saved myname variable: "
+       << (saved_name_variable != saved_snapshot.persistent_variables.end()
+               ? saved_name_variable->second.ToString()
+               : "<missing>"));
+  const auto saved_scr = saved_snapshot.persistent_variables.find("scr");
+  std::string saved_scr_position = "<missing>";
+  if (saved_scr != saved_snapshot.persistent_variables.end()) {
+    saved_scr_position =
+        inspect_pluto(saved_scr->second.ToString(),
+                      "(function() local ip = value.ip or {}; "
+                      "return 'file=' .. tostring(ip.file) .. "
+                      "'|label=' .. tostring(ip.label) .. "
+                      "'|line=' .. tostring(ip.line) .. "
+                      "'|block=' .. tostring(ip.block) .. "
+                      "'|index=' .. tostring(ip.index) .. "
+                      "'|node=' .. tostring(ip.node) .. "
+                      "'|count=' .. tostring(ip.count) end)()");
+  }
+  INFO("saved scr position: " << saved_scr_position);
+  std::string saved_backlog_summary = "<missing>";
+  const auto saved_log = saved_snapshot.persistent_variables.find("log");
+  if (saved_log != saved_snapshot.persistent_variables.end()) {
+    saved_backlog_summary =
+        inspect_pluto(saved_log->second.ToString(),
+                      "(function() local stack = value.stack or {}; "
+                      "local tail = stack[#stack] or {}; "
+                      "return 'size=' .. tostring(#stack) .. "
+                      "'|tail.file=' .. tostring(tail.file) .. "
+                      "'|tail.block=' .. tostring(tail.block) end)()");
+  }
+  INFO("saved backlog: " << saved_backlog_summary);
+  std::string journal_summary;
+  std::string saved_background_sources;
+  for (size_t index = 0; index < saved_snapshot.runtime_journal.size();
+       ++index) {
+    const RuntimeTag& command = saved_snapshot.runtime_journal[index];
+    if (command.name != "lyc") continue;
+    const auto id = command.attributes.find("id");
+    if (id == command.attributes.end() ||
+        id->second.ToString() != "1.0.0.bg.0.p.m.a.b.0") {
+      continue;
+    }
+    const auto file = command.attributes.find("file");
+    if (!saved_background_sources.empty()) saved_background_sources += " | ";
+    saved_background_sources +=
+        std::to_string(index) + ":" +
+        (file != command.attributes.end() ? file->second.ToString()
+                                          : "<no-file>");
+  }
+  INFO("saved background sources: " << saved_background_sources);
+  std::string saved_background_state;
+  for (size_t index = 2200; index < saved_snapshot.runtime_journal.size();
+       ++index) {
+    const RuntimeTag& command = saved_snapshot.runtime_journal[index];
+    const auto id = command.attributes.find("id");
+    if (id == command.attributes.end()) continue;
+    const std::string layer_id = id->second.ToString();
+    if (layer_id.rfind("1.0.0.bg.0", 0) != 0) continue;
+    if (command.name != "lyc" && command.name != "lydel" &&
+        command.name != "lyprop" && command.name != "lytween" &&
+        command.name != "lytweendel") {
+      continue;
+    }
+    if (!saved_background_state.empty()) saved_background_state += " | ";
+    saved_background_state +=
+        std::to_string(index) + ":" + command.name + " id=" + layer_id;
+    for (const char* attribute :
+         {"file", "alpha", "visible", "param", "value", "begin", "end",
+          "time", "left", "top", "xscale", "yscale"}) {
+      const auto found = command.attributes.find(attribute);
+      if (found != command.attributes.end()) {
+        saved_background_state +=
+            " " + std::string(attribute) + "=" + found->second.ToString();
+      }
+    }
+  }
+  INFO("saved background state: " << saved_background_state);
+  const size_t journal_begin = saved_snapshot.runtime_journal.size() > 80
+                                   ? saved_snapshot.runtime_journal.size() - 80
+                                   : 0;
+  for (size_t index = journal_begin;
+       index < saved_snapshot.runtime_journal.size(); ++index) {
+    const RuntimeTag& command = saved_snapshot.runtime_journal[index];
+    const auto id = command.attributes.find("id");
+    const auto file = command.attributes.find("file");
+    if (!journal_summary.empty()) journal_summary += " | ";
+    journal_summary += std::to_string(index) + ":" + command.name;
+    if (id != command.attributes.end()) {
+      journal_summary += " id=" + id->second.ToString();
+    }
+    if (file != command.attributes.end()) {
+      journal_summary += " file=" + file->second.ToString();
+    }
+  }
+  INFO("saved journal tail: " << journal_summary);
+  const bool expects_watamari_face =
+      std::filesystem::path(save_file).filename() == "watamari01save_3.dat";
+  bool saved_eye_animation = false;
+  bool saved_eye_position = false;
+  bool saved_mouth_animation = false;
+  for (const RuntimeTag& command : saved_snapshot.runtime_journal) {
+    const auto id = command.attributes.find("id");
+    if (id == command.attributes.end()) continue;
+    const std::string layer_id = id->second.ToString();
+    if (command.name == "anime" &&
+        layer_id == "10.2.13.0.0.1.b") {
+      saved_eye_animation = true;
+    } else if (command.name == "lyprop" &&
+               layer_id == "10.2.13.0.0.1.b") {
+      const auto left = command.attributes.find("left");
+      const auto top = command.attributes.find("top");
+      saved_eye_position =
+          left != command.attributes.end() && left->second.ToNumber() == 700 &&
+          top != command.attributes.end() && top->second.ToNumber() == 400;
+    } else if (command.name == "anime" &&
+               layer_id == "10.2.13.0.0.1.c.1") {
+      saved_mouth_animation = true;
+    }
+  }
+  if (expects_watamari_face) {
+    REQUIRE(saved_eye_animation);
+    REQUIRE(saved_eye_position);
+    REQUIRE(saved_mouth_animation);
+  }
+  RuntimeTag load;
+  load.name = "load";
+  load.attributes["file"] = Value(save_file);
+  std::string load_error;
+  const std::string sound_extension_before_load =
+      runtime.debug_lua_variable("game.soundext");
+  const std::string game_os_before_load =
+      runtime.debug_lua_variable("game.os");
+  const auto load_begin = std::chrono::steady_clock::now();
+  REQUIRE(runtime.Execute(load, nullptr, &load_error));
+  const auto load_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - load_begin);
+  INFO("load command elapsed ms: " << load_elapsed.count());
+  INFO("load error: " << load_error);
+  INFO("game before load: os=" << game_os_before_load
+                               << " soundext=" << sound_extension_before_load);
+
+  const auto layer_exists = [&](const std::string& id) {
+    const auto layers = runtime.layer_ids();
+    return std::find(layers.begin(), layers.end(), id) != layers.end();
+  };
+  const auto load_hook_active = [&] {
+    const auto frames = runtime.script_stack();
+    return frames.size() > 1u;
+  };
+  std::string restored_commands;
+  for (const auto& frame : runtime.script_stack()) {
+    for (const RuntimeTag& command : frame.reserved_commands) {
+      if (!restored_commands.empty()) restored_commands += " | ";
+      restored_commands += command.name;
+      const auto file = command.attributes.find("file");
+      const auto label = command.attributes.find("label");
+      if (file != command.attributes.end()) {
+        restored_commands += " file=" + file->second.ToString();
+      }
+      if (label != command.attributes.end()) {
+        restored_commands += " label=" + label->second.ToString();
+      }
+    }
+  }
+  INFO("restored commands: " << restored_commands);
+  REQUIRE(runtime.debug_variable("t.saveslot") == "0");
+  bool load_tick_ok = true;
+  for (size_t frame = 0;
+       frame < 60 &&
+       (layer_exists("loadmask") || runtime.transition_active() ||
+        load_hook_active());
+       ++frame) {
+    if (!runtime.Tick(1000)) {
+      load_tick_ok = false;
+      break;
+    }
+  }
+  const std::string saved_bgm_file =
+      runtime.debug_lua_variable("scr.bgm.file");
+  VariableStore sound_variables;
+  RuntimeTag sound_query;
+  sound_query.name = "var";
+  sound_query.attributes["system"] = Value("get_sound_info");
+  sound_query.attributes["name"] = Value("g.loaded_bgm");
+  sound_query.attributes["id"] = Value("bgm");
+  REQUIRE(runtime.Execute(sound_query, &sound_variables, &load_error));
+  INFO("saved BGM file: " << saved_bgm_file);
+  INFO("loaded BGM file: "
+       << sound_variables.Get("g.loaded_bgm.file").ToString());
+  INFO("loaded BGM playing: "
+       << sound_variables.Get("g.loaded_bgm.playing").ToString());
+  if (!saved_bgm_file.empty() && saved_bgm_file != "nil" &&
+      saved_bgm_file != "0") {
+    REQUIRE(sound_variables.Get("g.loaded_bgm.playing").ToString() == "1");
+  }
+  if (expects_watamari_face) {
+    VariableStore layer_variables;
+    const auto query_layer = [&](const char* id) {
+      RuntimeTag query;
+      query.name = "var";
+      query.attributes["system"] = Value("get_layer_info");
+      query.attributes["name"] = Value("g.layer");
+      query.attributes["id"] = Value(id);
+      REQUIRE(runtime.Execute(query, &layer_variables, &load_error));
+    };
+    query_layer("10.2.13.0.0.1.b");
+    REQUIRE(layer_variables.Get("g.layer.left").ToNumber() == 700);
+    REQUIRE(layer_variables.Get("g.layer.top").ToNumber() == 400);
+    REQUIRE(layer_variables.Get("g.layer.width").ToNumber() == 280);
+    REQUIRE(layer_variables.Get("g.layer.height").ToNumber() == 240);
+    query_layer("10.2.13.0.0.1.c");
+    REQUIRE(layer_variables.Get("g.layer.left").ToNumber() == 700);
+    REQUIRE(layer_variables.Get("g.layer.top").ToNumber() == 400);
+    query_layer("10.2.13.0.0.1.c.0");
+    REQUIRE(layer_variables.Get("g.layer.width").ToNumber() == 280);
+    REQUIRE(layer_variables.Get("g.layer.height").ToNumber() == 240);
+    query_layer("10.2.13.0.0.1.c.1");
+    REQUIRE(layer_variables.Get("g.layer.width").ToNumber() == 280);
+    REQUIRE(layer_variables.Get("g.layer.height").ToNumber() == 240);
+  }
+  for (const char* message_id : {"adv", "novel"}) {
+    VariableStore message_variables;
+    RuntimeTag query;
+    query.name = "var";
+    query.attributes["system"] = Value("get_message_tags");
+    query.attributes["name"] = Value("g.message");
+    query.attributes["id"] = Value(message_id);
+    query.attributes["allfont"] = Value(int64_t{0});
+    REQUIRE(runtime.Execute(query, &message_variables, &load_error));
+    const size_t count = static_cast<size_t>(
+        message_variables.Get("g.message.size").ToNumber());
+    for (size_t index = 0; index < count; ++index) {
+      const std::string serialized =
+          message_variables.Get("g.message." + std::to_string(index))
+              .ToString();
+      if (serialized.rfind("print", 0) == 0) {
+        INFO(message_id << " message tag: " << serialized);
+        REQUIRE(serialized.find(",data,") != std::string::npos);
+      }
+    }
+  }
+  std::string stack_state;
+  for (const auto& frame : runtime.script_stack()) {
+    if (!stack_state.empty()) stack_state += " | ";
+    const auto field = [&](const char* name) {
+      const auto found = frame.fields.find(name);
+      return found != frame.fields.end() ? found->second.ToString()
+                                         : std::string();
+    };
+    stack_state += field("file") + "#" + field("label") + ":" +
+                   field("line") + "@" + field("index");
+  }
+  std::string recent_trace;
+  const auto trace = runtime.command_trace();
+  const size_t trace_begin = trace.size() > 80 ? trace.size() - 80 : 0;
+  for (size_t index = trace_begin; index < trace.size(); ++index) {
+    if (!recent_trace.empty()) recent_trace += " | ";
+    recent_trace += trace[index];
+  }
+  INFO("load script state: " << static_cast<int>(runtime.script_state()));
+  INFO("load wait reason: " << runtime.script_wait_reason());
+  INFO("load runtime error: " << runtime.last_error());
+  INFO("game after load: os=" << runtime.debug_lua_variable("game.os")
+                              << " soundext="
+                              << runtime.debug_lua_variable("game.soundext"));
+  INFO("load dialog: active=" << runtime.dialog_active()
+                              << " title=" << runtime.dialog_title()
+                              << " message=" << runtime.dialog_message()
+                              << " text=" << runtime.dialog_text()
+                              << " textfield=" << runtime.dialog_text_field());
+  INFO("load t.saveslot: " << runtime.debug_variable("t.saveslot"));
+  INFO("load last script debug: " << runtime.last_script_debug_message());
+  INFO("load stack: " << stack_state);
+  INFO("load trace: " << recent_trace);
+  std::string loaded_layer_ids;
+  for (const std::string& id : runtime.layer_ids()) {
+    if (!loaded_layer_ids.empty()) loaded_layer_ids += ",";
+    loaded_layer_ids += id;
+  }
+  size_t loaded_nonblack_pixels = 0;
+  size_t loaded_nonwhite_pixels = 0;
+  const auto& loaded_frame = runtime.frame();
+  for (size_t offset = 0; offset + 3u < loaded_frame.size(); offset += 4u) {
+    if (loaded_frame[offset] != 0u || loaded_frame[offset + 1u] != 0u ||
+        loaded_frame[offset + 2u] != 0u) {
+      ++loaded_nonblack_pixels;
+    }
+    if (loaded_frame[offset] != 255u || loaded_frame[offset + 1u] != 255u ||
+        loaded_frame[offset + 2u] != 255u) {
+      ++loaded_nonwhite_pixels;
+    }
+  }
+  INFO("load layers: " << loaded_layer_ids);
+  INFO("load non-black pixels: " << loaded_nonblack_pixels);
+  INFO("load non-white pixels: " << loaded_nonwhite_pixels);
+  if (const char* expect_nonwhite =
+          std::getenv("AETHER_ARTEMIS_TEST_EXPECT_NONWHITE");
+      expect_nonwhite != nullptr && expect_nonwhite[0] == '1') {
+    REQUIRE(loaded_nonwhite_pixels > 0u);
+  }
+  if (const char* message_layer =
+          std::getenv("AETHER_ARTEMIS_TEST_MESSAGE_LAYER");
+      message_layer != nullptr && message_layer[0] != '\0') {
+    VariableStore message_variables;
+    RuntimeTag query;
+    query.name = "var";
+    query.attributes["system"] = Value("get_message_tags");
+    query.attributes["name"] = Value("g.loaded_message");
+    query.attributes["id"] = Value(message_layer);
+    query.attributes["allfont"] = Value(int64_t{1});
+    REQUIRE(runtime.Execute(query, &message_variables, &load_error));
+    const size_t count = static_cast<size_t>(
+        message_variables.Get("g.loaded_message.size").ToNumber());
+    bool has_print = false;
+    const char* expected_font =
+        std::getenv("AETHER_ARTEMIS_TEST_MESSAGE_FONT_CONTAINS");
+    bool has_expected_font = expected_font == nullptr || expected_font[0] == '\0';
+    for (size_t index = 0; index < count; ++index) {
+      const std::string serialized =
+          message_variables
+              .Get("g.loaded_message." + std::to_string(index))
+              .ToString();
+      has_print = has_print || serialized.rfind("print", 0) == 0;
+      has_expected_font =
+          has_expected_font || serialized.find(expected_font) != std::string::npos;
+    }
+    REQUIRE(has_print);
+    REQUIRE(has_expected_font);
+
+    const std::string dump_name =
+        ".aether-message-regression-" +
+        std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()) +
+        ".png";
+    RuntimeTag save_message;
+    save_message.name = "lysave";
+    save_message.attributes["id"] = Value(message_layer);
+    save_message.attributes["file"] = Value(dump_name);
+    REQUIRE(runtime.Execute(save_message, nullptr, &load_error));
+    const std::filesystem::path dump_path =
+        std::filesystem::path(runtime.debug_variable("s.savepath")) /
+        dump_name;
+    std::ifstream dump_input(dump_path, std::ios::binary);
+    std::vector<uint8_t> dump_bytes(
+        (std::istreambuf_iterator<char>(dump_input)),
+        std::istreambuf_iterator<char>());
+    if (const char* copy_path =
+            std::getenv("AETHER_ARTEMIS_TEST_MESSAGE_PNG_COPY");
+        copy_path != nullptr && copy_path[0] != '\0') {
+      WriteBinaryFile(copy_path, dump_bytes);
+    }
+    std::error_code remove_error;
+    std::filesystem::remove(dump_path, remove_error);
+    REQUIRE_FALSE(dump_bytes.empty());
+    RgbaImage message_image;
+    REQUIRE(ImageDecoder::Decode(dump_bytes.data(), dump_bytes.size(),
+                                 dump_name, &message_image, &load_error));
+    bool has_nontransparent_pixel = false;
+    for (size_t offset = 3; offset < message_image.pixels.size();
+         offset += 4) {
+      if (message_image.pixels[offset] != 0) {
+        has_nontransparent_pixel = true;
+        break;
+      }
+    }
+    REQUIRE(has_nontransparent_pixel);
+  }
+  if (const char* skip_history =
+          std::getenv("AETHER_ARTEMIS_TEST_SKIP_HISTORY_UI");
+      skip_history != nullptr && skip_history[0] == '1') {
+    return;
+  }
+  const std::vector<RuntimeUiTarget> loaded_targets = runtime.click_targets();
+  std::string loaded_target_ids;
+  for (const RuntimeUiTarget& item : loaded_targets) {
+    if (!loaded_target_ids.empty()) loaded_target_ids += ",";
+    loaded_target_ids += item.id;
+  }
+  INFO("loaded click targets: " << loaded_target_ids);
+  const auto history_target = std::find_if(
+      loaded_targets.begin(), loaded_targets.end(),
+      [](const RuntimeUiTarget& item) {
+        return item.id == "1.80.mw.bt.dc.1.13.0";
+      });
+  REQUIRE(history_target != loaded_targets.end());
+  const double history_x = history_target->has_hit_point
+                               ? history_target->hit_x
+                               : history_target->left +
+                                     history_target->width * 0.5;
+  const double history_y = history_target->has_hit_point
+                               ? history_target->hit_y
+                               : history_target->top +
+                                     history_target->height * 0.5;
+  INFO("history target: left=" << history_target->left
+                               << " top=" << history_target->top
+                               << " size=" << history_target->width << "x"
+                               << history_target->height << " hit="
+                               << history_x << "," << history_y);
+  RuntimeInput history_input;
+  history_input.pointer_id = 0;
+  history_input.x = history_x;
+  history_input.y = history_y;
+  history_input.button = 0;
+  history_input.type = RuntimeInputType::kPointerMove;
+  runtime.SendInput(history_input);
+  REQUIRE(runtime.Tick(16));
+  history_input.type = RuntimeInputType::kPointerDown;
+  runtime.SendInput(history_input);
+  REQUIRE(runtime.Tick(16));
+  history_input.type = RuntimeInputType::kPointerUp;
+  runtime.SendInput(history_input);
+  REQUIRE(runtime.Tick(16));
+  for (size_t frame = 0; frame < 30 && !layer_exists("500"); ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  if (!layer_exists("500")) {
+    history_input.type = RuntimeInputType::kPointerMove;
+    history_input.x = 0;
+    history_input.y = 0;
+    runtime.SendInput(history_input);
+    REQUIRE(runtime.Tick(16));
+    history_input.x = history_x;
+    history_input.y = history_y;
+    runtime.SendInput(history_input);
+    REQUIRE(runtime.Tick(16));
+    history_input.type = RuntimeInputType::kPointerDown;
+    runtime.SendInput(history_input);
+    REQUIRE(runtime.Tick(16));
+    history_input.type = RuntimeInputType::kPointerUp;
+    runtime.SendInput(history_input);
+    REQUIRE(runtime.Tick(16));
+    for (size_t frame = 0; frame < 30 && !layer_exists("500"); ++frame) {
+      REQUIRE(runtime.Tick(16));
+    }
+  }
+  if (!layer_exists("500")) {
+    RuntimeInput history_key;
+    history_key.key = 119;
+    history_key.type = RuntimeInputType::kKeyDown;
+    runtime.SendInput(history_key);
+    REQUIRE(runtime.Tick(16));
+    history_key.type = RuntimeInputType::kKeyUp;
+    runtime.SendInput(history_key);
+    REQUIRE(runtime.Tick(16));
+    for (size_t frame = 0; frame < 240 && !layer_exists("500"); ++frame) {
+      REQUIRE(runtime.Tick(16));
+    }
+  }
+  for (size_t frame = 0;
+       frame < 240 &&
+       (runtime.transition_active() ||
+        runtime.script_state() != ScriptRunState::kWaitingForInput);
+       ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  REQUIRE(runtime.Tick(16));
+  REQUIRE(runtime.Tick(16));
+  INFO("history runtime error: " << runtime.last_error());
+  INFO("history ui: " << runtime.debug_lua_variable("flg.ui"));
+  INFO("history button: name=" << runtime.debug_lua_variable("btn.name")
+                               << " cursor="
+                               << runtime.debug_lua_variable("btn.cursor")
+                               << " click="
+                               << runtime.debug_lua_variable("flg.btnclick"));
+  INFO("history wait flag: "
+       << runtime.debug_lua_variable("flg.waitflag"));
+  INFO("history log stack: " << runtime.debug_lua_variable("log.stack"));
+  INFO("history layers: "
+       << [&] {
+            std::string result;
+            for (const std::string& id : runtime.layer_ids()) {
+              if (id.rfind("500", 0) != 0) continue;
+              if (!result.empty()) result += ",";
+              result += id;
+            }
+            return result;
+          }());
+  INFO("history text layer geometry: "
+       << [&] {
+            std::string result;
+            for (const char* id :
+                 {"500", "500.bt", "500.bt.tx", "500.bt.tx.1",
+                  "500.bt.tx.1.1", "500.bt.tx.2.0",
+                  "500.bt.tx.2.1"}) {
+              VariableStore fields;
+              RuntimeTag query;
+              query.name = "var";
+              query.attributes["system"] = Value("get_layer_info");
+              query.attributes["name"] = Value("t.layer");
+              query.attributes["id"] = Value(id);
+              runtime.Execute(query, &fields, &load_error);
+              if (!result.empty()) result += " | ";
+              result +=
+                  std::string(id) + ":left=" +
+                  fields.Get("t.layer.left").ToString() + ",top=" +
+                  fields.Get("t.layer.top").ToString() + ",size=" +
+                  fields.Get("t.layer.width").ToString() + "x" +
+                  fields.Get("t.layer.height").ToString() + ",alpha=" +
+                  fields.Get("t.layer.alpha").ToString() + ",visible=" +
+                  fields.Get("t.layer.visible").ToString();
+            }
+            return result;
+          }());
+  INFO("history precondition trace: "
+       << [&] {
+            std::string result;
+            const auto history_trace = runtime.command_trace();
+            const size_t begin =
+                history_trace.size() > 80 ? history_trace.size() - 80 : 0;
+            for (size_t index = begin; index < history_trace.size(); ++index) {
+              if (!result.empty()) result += " | ";
+              result += history_trace[index];
+            }
+            return result;
+          }());
+  REQUIRE(layer_exists("500"));
+  size_t history_print_count = 0;
+  std::string history_print_tags;
+  std::string history_all_tags;
+  for (size_t row = 1; row <= 5; ++row) {
+    for (const char* part : {"0", "1"}) {
+      const std::string id =
+          "500.bt.tx." + std::to_string(row) + "." + part;
+      VariableStore message_variables;
+      RuntimeTag query;
+      query.name = "var";
+      query.attributes["system"] = Value("get_message_tags");
+      query.attributes["name"] = Value("g.history");
+      query.attributes["id"] = Value(id);
+      query.attributes["allfont"] = Value(int64_t{0});
+      REQUIRE(runtime.Execute(query, &message_variables, &load_error));
+      const size_t count = static_cast<size_t>(
+          message_variables.Get("g.history.size").ToNumber());
+      for (size_t index = 0; index < count; ++index) {
+        const std::string serialized =
+            message_variables.Get("g.history." + std::to_string(index))
+                .ToString();
+        if (!history_all_tags.empty()) history_all_tags += " | ";
+        history_all_tags += id + ":" + serialized;
+        if (serialized.rfind("print", 0) != 0) continue;
+        ++history_print_count;
+        if (!history_print_tags.empty()) history_print_tags += " | ";
+        history_print_tags += id + ":" + serialized;
+      }
+    }
+  }
+  INFO("history all tags: " << history_all_tags);
+  INFO("history print tags: " << history_print_tags);
+  INFO("history trace tail: "
+       << [&] {
+            std::string result;
+            const auto history_trace = runtime.command_trace();
+            const size_t begin =
+                history_trace.size() > 180 ? history_trace.size() - 180 : 0;
+            for (size_t index = begin; index < history_trace.size(); ++index) {
+              if (!result.empty()) result += " | ";
+              result += history_trace[index];
+            }
+            return result;
+          }());
+  if (const char* dump =
+          std::getenv("AETHER_ARTEMIS_TEST_HISTORY_FRAME_RGBA");
+      dump != nullptr && dump[0] != '\0') {
+    WriteBinaryFile(dump, runtime.frame());
+  }
+  REQUIRE(history_print_count != 0u);
+  std::string background_layer_detail;
+  for (const char* id : {"1.0", "1.0.0", "1.0.0.bg",
+                         "1.0.0.bg.0", "1.0.0.bg.0.p",
+                         "1.0.0.bg.0.p.m", "1.0.0.bg.0.p.m.a",
+                         "1.0.0.bg.0.p.m.a.b",
+                         "1.0.0.bg.0.p.m.a.b.0"}) {
+    VariableStore layer_variables;
+    RuntimeTag query;
+    query.name = "var";
+    query.attributes["system"] = Value("get_layer_info");
+    query.attributes["name"] = Value("g.inspect");
+    query.attributes["id"] = Value(id);
+    REQUIRE(runtime.Execute(query, &layer_variables, &load_error));
+    if (!background_layer_detail.empty()) background_layer_detail += " | ";
+    background_layer_detail +=
+        std::string(id) + ":left=" +
+        layer_variables.Get("g.inspect.left").ToString() + ",top=" +
+        layer_variables.Get("g.inspect.top").ToString() + ",size=" +
+        layer_variables.Get("g.inspect.width").ToString() + "x" +
+        layer_variables.Get("g.inspect.height").ToString() + ",scale=" +
+        layer_variables.Get("g.inspect.xscale").ToString() + "x" +
+        layer_variables.Get("g.inspect.yscale").ToString() + ",alpha=" +
+        layer_variables.Get("g.inspect.alpha").ToString() + ",visible=" +
+        layer_variables.Get("g.inspect.visible").ToString();
+  }
+  INFO("load background layers: " << background_layer_detail);
+  INFO("load nonblack pixels: " << loaded_nonblack_pixels << "/"
+                                << runtime.width() * runtime.height());
+  if (const char* dump = std::getenv("AETHER_ARTEMIS_TEST_FRAME_RGBA");
+      dump != nullptr && dump[0] != '\0') {
+    WriteBinaryFile(dump, runtime.frame());
+  }
+  REQUIRE(load_tick_ok);
+  REQUIRE_FALSE(runtime.dialog_active());
+  REQUIRE_FALSE(layer_exists("loadmask"));
+}
+
+TEST_CASE("Artemis color links dispatch native span events") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_ROOT_PFS to run this fixture test");
+  }
+
+  ArtemisVfs source_vfs;
+  PfError storage_error;
+  REQUIRE(source_vfs.Mount(std::filesystem::path(target).parent_path(), {},
+                           &storage_error));
+  std::vector<uint8_t> font;
+  REQUIRE(source_vfs.ReadAll("_data/font/NotoSerifJP-Regular.otf", &font,
+                             &storage_error));
+
+  TemporaryGame game{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-text-link-events-" +
+       std::to_string(std::chrono::steady_clock::now()
+                          .time_since_epoch()
+                          .count()))};
+  WriteBinaryFile(game.path / "_data/font/game.otf", font);
+  WriteTextFile(game.path / "system.ini", R"INI(
+    [WINDOWS]
+    WIDTH=240
+    HEIGHT=120
+    BOOT=system/first.iet
+  )INI");
+  WriteTextFile(game.path / "system/first.iet", R"IET(
+    [fontdefault face="_data/font/game.otf" left="10" top="10"
+      width="200" height="80" size="48" color="0xffffffff"]
+    [chgmsg id="98.link"]
+    [fontinit]
+    [link type="1" color="0xff00ff00" shadowcolor="0xff000000"
+      outlinecolor="0xff000000" file="system/link_event.iet"
+      label="entry" call="1"]
+    [print data="A"]
+    [/link]
+    [stop]
+  )IET");
+  WriteTextFile(game.path / "system/link_event.iet", R"IET(
+    *entry
+    [var name="g.link_events" data="$g.link_events + 1"]
+    [return]
+  )IET");
+
+  ArtemisVfs test_vfs;
+  REQUIRE(test_vfs.Mount(game.path, {}, &storage_error));
+  ArtemisRenderer locator(&test_vfs);
+  locator.Resize(240, 120);
+  VariableStore variables;
+  std::string error;
+  RuntimeTag font_default;
+  font_default.name = "fontdefault";
+  font_default.attributes["face"] = Value("_data/font/game.otf");
+  font_default.attributes["left"] = Value(int64_t{10});
+  font_default.attributes["top"] = Value(int64_t{10});
+  font_default.attributes["width"] = Value(int64_t{200});
+  font_default.attributes["height"] = Value(int64_t{80});
+  font_default.attributes["size"] = Value(int64_t{48});
+  font_default.attributes["color"] = Value("0xffffffff");
+  REQUIRE(locator.Execute(font_default, &variables, &error));
+  RuntimeTag change;
+  change.name = "chgmsg";
+  change.attributes["id"] = Value("98.link");
+  REQUIRE(locator.Execute(change, &variables, &error));
+  RuntimeTag init;
+  init.name = "fontinit";
+  REQUIRE(locator.Execute(init, &variables, &error));
+  RuntimeTag link;
+  link.name = "link";
+  link.attributes["type"] = Value("1");
+  link.attributes["color"] = Value("0xff00ff00");
+  link.attributes["shadowcolor"] = Value("0xff000000");
+  link.attributes["outlinecolor"] = Value("0xff000000");
+  REQUIRE(locator.Execute(link, &variables, &error));
+  RuntimeTag print;
+  print.name = "print";
+  print.attributes["data"] = Value("A");
+  REQUIRE(locator.Execute(print, &variables, &error));
+  double hit_x = 0;
+  double hit_y = 0;
+  REQUIRE(locator.GetLayerHitPoint("98.link", &hit_x, &hit_y));
+  REQUIRE(locator.TextLinkAt(hit_x, hit_y).has_value());
+
+  ArtemisRuntime runtime;
+  REQUIRE(runtime.Open(game.path));
+  INFO(runtime.last_error());
+  RuntimeInput input;
+  input.pointer_id = 9;
+  input.type = RuntimeInputType::kPointerMove;
+  input.x = hit_x;
+  input.y = hit_y;
+  runtime.SendInput(input);
+  const bool rollover_tick = runtime.Tick(1);
+  INFO(runtime.last_error());
+  REQUIRE(rollover_tick);
+  REQUIRE(runtime.Tick(1));
+  REQUIRE(runtime.debug_variable("g.link_events") == "1");
+
+  input.type = RuntimeInputType::kPointerDown;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(1));
+  input.type = RuntimeInputType::kPointerUp;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(1));
+  REQUIRE(runtime.Tick(1));
+  REQUIRE(runtime.debug_variable("g.link_events") == "2");
+
+  input.type = RuntimeInputType::kPointerMove;
+  input.x = 230;
+  input.y = 110;
+  runtime.SendInput(input);
+  REQUIRE(runtime.Tick(1));
+  REQUIRE(runtime.Tick(1));
+  REQUIRE(runtime.debug_variable("g.link_events") == "3");
+}
+
+TEST_CASE("Whiteboard legacy saves restore authored message layers") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_WHITEBOARD_ROOT");
+  const char* savedata =
+      std::getenv("AETHER_ARTEMIS_TEST_WHITEBOARD_SAVEDATA_ROOT");
+  if (target == nullptr || target[0] == '\0' || savedata == nullptr ||
+      savedata[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_WHITEBOARD_ROOT, AETHER_ARTEMIS_TEST_WHITEBOARD_SAVEDATA_ROOT to run this fixture test");
+  }
+
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(savedata);
+  REQUIRE(runtime.Open(target));
+  INFO(runtime.last_error());
+
+  RuntimeTag load;
+  load.name = "load";
+  load.attributes["file"] = Value("save0.dat");
+  std::string error;
+  REQUIRE(runtime.Execute(load, nullptr, &error));
+  INFO(error);
+  for (size_t frame = 0;
+       frame < 600 &&
+       (runtime.transition_active() ||
+        runtime.script_state() != ScriptRunState::kWaitingForInput);
+       ++frame) {
+    REQUIRE(runtime.Tick(16));
+  }
+  REQUIRE(runtime.script_state() == ScriptRunState::kWaitingForInput);
+
+  INFO("legacy current message: "
+       << runtime.debug_variable("s.current_message_layer"));
+  REQUIRE(runtime.debug_variable("s.current_message_layer").empty());
+  size_t print_layers = 0;
+  size_t default_prints = 0;
+  size_t stale_selection_prints = 0;
+  double default_left = 0;
+  double default_top = 0;
+  std::string message_summary;
+  for (const std::string& id :
+       {"message", "81.select", "select", "name", "bbs"}) {
+    VariableStore values;
+    RuntimeTag query;
+    query.name = "var";
+    query.attributes["name"] = Value("q.message");
+    query.attributes["system"] = Value("get_message_tags");
+    query.attributes["id"] = Value(id);
+    query.attributes["allfont"] = Value("0");
+    REQUIRE(runtime.Execute(query, &values, &error));
+    const size_t size = static_cast<size_t>(
+        std::max<double>(0, values.Get("q.message.size").ToNumber()));
+    bool has_print = false;
+    std::string tags;
+    for (size_t index = 0; index < size; ++index) {
+      const std::string serialized =
+          values.Get("q.message." + std::to_string(index)).ToString();
+      if (!tags.empty()) tags += " / ";
+      tags += serialized;
+      if (serialized.rfind("print", 0) == 0) {
+        has_print = true;
+        if (id == "message") ++default_prints;
+        if (id == "81.select") ++stale_selection_prints;
+      }
+    }
+    if (!has_print) continue;
+    ++print_layers;
+
+    VariableStore geometry;
+    query.attributes["name"] = Value("q.layer");
+    query.attributes["system"] = Value("get_layer_info");
+    REQUIRE(runtime.Execute(query, &geometry, &error));
+    if (id == "message") {
+      default_left = geometry.Get("q.layer.left").ToNumber();
+      default_top = geometry.Get("q.layer.top").ToNumber();
+    }
+    if (!message_summary.empty()) message_summary += " | ";
+    message_summary +=
+        id + ":left=" + geometry.Get("q.layer.left").ToString() +
+        ",top=" + geometry.Get("q.layer.top").ToString() + ",size=" +
+        geometry.Get("q.layer.width").ToString() + "x" +
+        geometry.Get("q.layer.height").ToString() + ",tags=" + tags;
+  }
+  INFO("legacy message layers: " << message_summary);
+  REQUIRE(print_layers != 0u);
+  REQUIRE(default_prints != 0u);
+  REQUIRE(stale_selection_prints == 0u);
+  REQUIRE(default_left == 150);
+  REQUIRE(default_top == 433);
+}
+
+TEST_CASE("Whiteboard menu save load and home flows preserve layout") {
+  const char* target = std::getenv("AETHER_ARTEMIS_TEST_WHITEBOARD_ROOT");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_WHITEBOARD_ROOT to run this fixture test");
+  }
+
+  TemporaryGame mounted{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-whiteboard-mounted-" +
+       std::to_string(std::chrono::steady_clock::now()
+                          .time_since_epoch()
+                          .count()))};
+  const std::filesystem::path target_path(target);
+  const std::filesystem::path archive =
+      std::filesystem::is_directory(target_path)
+          ? target_path / "root.pfs"
+          : target_path;
+  std::filesystem::create_directories(mounted.path);
+  std::error_code link_error;
+  std::filesystem::create_hard_link(archive, mounted.path / "root.pfs",
+                                    link_error);
+  if (link_error) {
+    std::filesystem::copy_file(archive, mounted.path / "root.pfs",
+                               std::filesystem::copy_options::overwrite_existing);
+  }
+  ArtemisVfs mounted_vfs;
+  PfError mounted_error;
+  REQUIRE(mounted_vfs.Mount(mounted.path, {}, &mounted_error));
+  std::vector<uint8_t> slider_base_bytes;
+  std::vector<uint8_t> slider_cursor_bytes;
+  REQUIRE(mounted_vfs.ReadAll("img_l/slider_base.png", &slider_base_bytes,
+                              &mounted_error));
+  REQUIRE(mounted_vfs.ReadAll("img_l/slider_cursor.png", &slider_cursor_bytes,
+                              &mounted_error));
+  RgbaImage slider_base_image;
+  RgbaImage slider_cursor_image;
+  std::string slider_image_error;
+  REQUIRE(ImageDecoder::Decode(slider_base_bytes.data(),
+                               slider_base_bytes.size(), "slider_base.png",
+                               &slider_base_image, &slider_image_error));
+  REQUIRE(ImageDecoder::Decode(slider_cursor_bytes.data(),
+                               slider_cursor_bytes.size(), "slider_cursor.png",
+                               &slider_cursor_image, &slider_image_error));
+  INFO("slider assets: base=" << slider_base_image.width << "x"
+                               << slider_base_image.height << " cursor="
+                               << slider_cursor_image.width << "x"
+                               << slider_cursor_image.height);
+  TemporaryGame writable{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-whiteboard-layout-" +
+       std::to_string(std::chrono::steady_clock::now()
+                          .time_since_epoch()
+                          .count()))};
+  PlatformCaptureLogger logger;
+  ArtemisRuntime runtime(&logger);
+  runtime.SetWritablePath(writable.path);
+  REQUIRE(runtime.Open(mounted.path));
+  INFO(runtime.last_error());
+
+  const auto run_until_wait = [&](const char* phase) {
+    INFO("phase: " << phase);
+    for (size_t frame = 0; frame < 1800; ++frame) {
+      if (!runtime.Tick(16)) {
+        FAIL("runtime error: " << runtime.last_error());
+      }
+      if (runtime.dialog_active() ||
+          runtime.script_state() == ScriptRunState::kStopped ||
+          runtime.script_state() == ScriptRunState::kWaitingForInput) {
+        return;
+      }
+    }
+    FAIL("Whiteboard did not reach a stable input state");
+  };
+  const auto click = [&](const std::string& id, bool prefer_center = false) {
+    RuntimeInput input;
+    input.pointer_id = 1;
+    input.x = runtime.width() * 0.5;
+    input.y = runtime.height() * 0.5;
+    if (!id.empty()) {
+      const auto targets = runtime.click_targets();
+      const auto found = std::find_if(
+          targets.begin(), targets.end(), [&](const RuntimeUiTarget& candidate) {
+            return candidate.id == id;
+          });
+      REQUIRE(found != targets.end());
+      input.x = prefer_center && found->center_hit
+                    ? found->left + found->width * 0.5
+                    : (found->has_hit_point ? found->hit_x
+                                            : found->left + found->width * 0.5);
+      input.y = prefer_center && found->center_hit
+                    ? found->top + found->height * 0.5
+                    : (found->has_hit_point ? found->hit_y
+                                            : found->top + found->height * 0.5);
+    }
+    input.type = RuntimeInputType::kPointerMove;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerDown;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerUp;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+  };
+
+  run_until_wait("title");
+  click("1.aaa.0");
+  run_until_wait("title menu");
+  click("2.hajimekara.0");
+  run_until_wait("new game opening");
+  click("");
+  run_until_wait("choice");
+
+  VariableStore inspected;
+  std::string error;
+  RuntimeTag tags;
+  tags.name = "var";
+  tags.attributes["name"] = Value("q.tags");
+  tags.attributes["system"] = Value("get_message_tags");
+  tags.attributes["id"] = Value("81.select");
+  tags.attributes["allfont"] = Value("1");
+  REQUIRE(runtime.Execute(tags, &inspected, &error));
+  const size_t count = static_cast<size_t>(
+      std::max<double>(0, inspected.Get("q.tags.size").ToNumber()));
+  REQUIRE(count == 12u);
+  REQUIRE(inspected.Get("q.tags.4").ToString() == "print,data,はい");
+  REQUIRE(inspected.Get("q.tags.8").ToString() == "print,data,いいえ");
+
+  click("70.sel1.0");
+  run_until_wait("story");
+  const auto stack = runtime.script_stack();
+  REQUIRE(!stack.empty());
+  const auto story = std::find_if(stack.begin(), stack.end(), [](const auto& frame) {
+    const auto file = frame.fields.find("file");
+    return file != frame.fields.end() &&
+           file->second.ToString().find("s00.iet") != std::string::npos;
+  });
+  REQUIRE(story != stack.end());
+  REQUIRE(story->fields.at("index").ToNumber() > 22.0);
+
+  for (size_t frame = 0; frame < 120; ++frame) REQUIRE(runtime.Tick(16));
+  const auto crop_hash = [&](double left, double top, double width,
+                             double height) {
+    const uint32_t x0 = static_cast<uint32_t>(std::clamp(
+        std::floor(left), 0.0, static_cast<double>(runtime.width())));
+    const uint32_t y0 = static_cast<uint32_t>(std::clamp(
+        std::floor(top), 0.0, static_cast<double>(runtime.height())));
+    const uint32_t x1 = static_cast<uint32_t>(std::clamp(
+        std::ceil(left + width), 0.0, static_cast<double>(runtime.width())));
+    const uint32_t y1 = static_cast<uint32_t>(std::clamp(
+        std::ceil(top + height), 0.0, static_cast<double>(runtime.height())));
+    uint64_t hash = 1469598103934665603ull;
+    const auto& frame = runtime.frame();
+    for (uint32_t y = y0; y < y1; ++y) {
+      for (uint32_t x = x0; x < x1; ++x) {
+        const size_t offset =
+            (static_cast<size_t>(y) * runtime.width() + x) * 4u;
+        for (size_t channel = 0; channel < 4u; ++channel) {
+          hash ^= frame[offset + channel];
+          hash *= 1099511628211ull;
+        }
+      }
+    }
+    return hash;
+  };
+  const uint64_t story_text_hash =
+      crop_hash(60.0, 400.0, runtime.width() - 120.0, 220.0);
+  const std::vector<uint8_t> story_frame = runtime.frame();
+  const auto message_tags = [&] {
+    VariableStore values;
+    RuntimeTag query;
+    query.name = "var";
+    query.attributes["name"] = Value("q.message");
+    query.attributes["system"] = Value("get_message_tags");
+    query.attributes["id"] = Value("message");
+    query.attributes["allfont"] = Value("1");
+    REQUIRE(runtime.Execute(query, &values, &error));
+    std::vector<std::string> result;
+    const size_t size = static_cast<size_t>(
+        std::max<double>(0, values.Get("q.message.size").ToNumber()));
+    for (size_t index = 0; index < size; ++index) {
+      result.push_back(
+          values.Get("q.message." + std::to_string(index)).ToString());
+    }
+    return result;
+  };
+  const auto message_geometry = [&] {
+    VariableStore values;
+    RuntimeTag query;
+    query.name = "var";
+    query.attributes["name"] = Value("q.layer");
+    query.attributes["system"] = Value("get_layer_info");
+    query.attributes["id"] = Value("message");
+    REQUIRE(runtime.Execute(query, &values, &error));
+    return std::array<double, 4>{
+        values.Get("q.layer.left").ToNumber(),
+        values.Get("q.layer.top").ToNumber(),
+        values.Get("q.layer.width").ToNumber(),
+        values.Get("q.layer.height").ToNumber()};
+  };
+  const std::vector<std::string> story_message_tags = message_tags();
+  const std::array<double, 4> story_message_geometry = message_geometry();
+
+  click("80.menu.0");
+  run_until_wait("right-click menu");
+  click("97.scr.0");
+  run_until_wait("settings page");
+  INFO("settings input: " << runtime.last_input_debug());
+  INFO("settings error: " << runtime.last_error());
+  std::string settings_trace;
+  for (const auto& command : runtime.command_trace()) {
+    if (command.find(":slider") == std::string::npos) continue;
+    if (!settings_trace.empty()) settings_trace += " | ";
+    settings_trace += command;
+  }
+  INFO("settings sliders: " << settings_trace);
+  REQUIRE(runtime.script_state() != ScriptRunState::kError);
+  REQUIRE(runtime.last_error().empty());
+  std::string settings_targets;
+  for (const auto& target_item : runtime.click_targets()) {
+    if (!settings_targets.empty()) settings_targets += ",";
+    settings_targets += target_item.id;
+  }
+  INFO("settings targets: " << settings_targets);
+  const auto layer_geometry = [&](const std::string& id) {
+    VariableStore values;
+    RuntimeTag query;
+    query.name = "var";
+    query.attributes["name"] = Value("q.slider");
+    query.attributes["system"] = Value("get_layer_info");
+    query.attributes["id"] = Value(id);
+    REQUIRE(runtime.Execute(query, &values, &error));
+    return std::array<double, 4>{
+        values.Get("q.slider.left").ToNumber(),
+        values.Get("q.slider.top").ToNumber(),
+        values.Get("q.slider.width").ToNumber(),
+        values.Get("q.slider.height").ToNumber()};
+  };
+  std::string slider_geometry_summary;
+  for (size_t slider = 0; slider < 4; ++slider) {
+    const std::string background =
+        "__artemis_ui_slider." + std::to_string(slider) + ".background";
+    const auto background_geometry = layer_geometry(background);
+    const auto controller_geometry = layer_geometry(
+        "__artemis_ui_slider." + std::to_string(slider) + ".controller");
+    if (!slider_geometry_summary.empty()) slider_geometry_summary += " | ";
+    slider_geometry_summary +=
+        std::to_string(slider) + ":background=" +
+        std::to_string(background_geometry[0]) + "," +
+        std::to_string(background_geometry[1]) + " " +
+        std::to_string(background_geometry[2]) + "x" +
+        std::to_string(background_geometry[3]) + " controller=" +
+        std::to_string(controller_geometry[0]) + "," +
+        std::to_string(controller_geometry[1]) + " " +
+        std::to_string(controller_geometry[2]) + "x" +
+        std::to_string(controller_geometry[3]);
+  }
+  INFO("settings slider geometry: " << slider_geometry_summary);
+  const auto bgm_geometry =
+      layer_geometry("__artemis_ui_slider.0.background");
+  REQUIRE(bgm_geometry[2] == static_cast<double>(slider_base_image.width));
+  REQUIRE(bgm_geometry[3] == static_cast<double>(slider_base_image.height));
+  const std::string bgm_volume_before = runtime.debug_variable("s.bgmvol");
+  RuntimeInput slider_click;
+  slider_click.pointer_id = 2;
+  slider_click.x = bgm_geometry[0] + bgm_geometry[2] * 0.25;
+  slider_click.y = bgm_geometry[1] + bgm_geometry[3] * 0.5;
+  slider_click.button = 0;
+  slider_click.type = RuntimeInputType::kPointerMove;
+  runtime.SendInput(slider_click);
+  REQUIRE(runtime.Tick(16));
+  slider_click.type = RuntimeInputType::kPointerDown;
+  runtime.SendInput(slider_click);
+  REQUIRE(runtime.Tick(16));
+  slider_click.type = RuntimeInputType::kPointerUp;
+  runtime.SendInput(slider_click);
+  REQUIRE(runtime.Tick(16));
+  INFO("BGM slider value: " << bgm_volume_before << " -> "
+                             << runtime.debug_variable("s.bgmvol"));
+  REQUIRE(runtime.debug_variable("s.bgmvol") != bgm_volume_before);
+  click("96.del.0");
+  run_until_wait("story after settings");
+  click("80.menu.0");
+  run_until_wait("right-click menu after settings");
+  click("96.save.0");
+  run_until_wait("save page");
+
+  const auto save_targets = runtime.click_targets();
+  std::string save_target_ids;
+  for (const RuntimeUiTarget& target : save_targets) {
+    if (!save_target_ids.empty()) save_target_ids += ",";
+    save_target_ids += target.id;
+  }
+  INFO("save page targets: " << save_target_ids);
+  for (size_t slot = 0; slot < 11; ++slot) {
+    const std::string id = "97." + std::to_string(slot) + ".0";
+    const auto target = std::find_if(
+        save_targets.begin(), save_targets.end(),
+        [&](const RuntimeUiTarget& candidate) { return candidate.id == id; });
+    REQUIRE(target != save_targets.end());
+    REQUIRE(target->left == Catch::Approx(97.0 + 239.0 * (slot % 4)));
+    REQUIRE(target->top == Catch::Approx(56.0 + 184.0 * (slot / 4)));
+  }
+
+  const auto save_slot = [&](size_t slot) {
+    const auto before_targets = runtime.click_targets();
+    const std::string target_id = "97." + std::to_string(slot) + ".0";
+    const auto before_target = std::find_if(
+        before_targets.begin(), before_targets.end(),
+        [&](const RuntimeUiTarget& candidate) {
+          return candidate.id == target_id;
+        });
+    REQUIRE(before_target != before_targets.end());
+    const uint64_t placeholder_hash =
+        crop_hash(before_target->left, before_target->top,
+                  before_target->width, before_target->height);
+    click("97." + std::to_string(slot) + ".0");
+    run_until_wait("save confirmation");
+    REQUIRE(runtime.dialog_active());
+    REQUIRE(runtime.dialog_title() == "確認");
+    REQUIRE(runtime.CompleteDialog(1, ""));
+    run_until_wait("save completion");
+    REQUIRE_FALSE(runtime.dialog_active());
+    const auto find_saved_file = [&](const std::string& name) {
+      for (const auto& entry :
+           std::filesystem::recursive_directory_iterator(writable.path)) {
+        if (entry.is_regular_file() && entry.path().filename() == name) {
+          return entry.path();
+        }
+      }
+      return std::filesystem::path{};
+    };
+    const auto state =
+        find_saved_file("save" + std::to_string(slot) + ".dat");
+    const auto image =
+        find_saved_file("save" + std::to_string(slot) + ".png");
+    REQUIRE_FALSE(state.empty());
+    REQUIRE(std::filesystem::file_size(state) > 0u);
+    REQUIRE_FALSE(image.empty());
+    REQUIRE(std::filesystem::file_size(image) > 0u);
+    REQUIRE(runtime.last_error().empty());
+    const auto after_targets = runtime.click_targets();
+    const auto after_target = std::find_if(
+        after_targets.begin(), after_targets.end(),
+        [&](const RuntimeUiTarget& candidate) {
+          return candidate.id == target_id;
+        });
+    REQUIRE(after_target != after_targets.end());
+    REQUIRE(crop_hash(after_target->left, after_target->top,
+                      after_target->width, after_target->height) !=
+            placeholder_hash);
+  };
+  save_slot(0);
+  save_slot(1);
+
+  click("96.ret.0");
+  run_until_wait("right-click menu after saves");
+  click("96.load.0");
+  run_until_wait("load page");
+
+  click("97.2.0");
+  run_until_wait("empty load error");
+  REQUIRE(runtime.dialog_active());
+  REQUIRE(runtime.CompleteDialog(1, ""));
+  run_until_wait("load page after empty slot");
+  REQUIRE(runtime.script_state() != ScriptRunState::kError);
+  REQUIRE(runtime.last_error().empty());
+
+  click("97.0.0");
+  run_until_wait("loaded story");
+  for (size_t frame = 0; frame < 120; ++frame) REQUIRE(runtime.Tick(16));
+  REQUIRE(runtime.script_state() == ScriptRunState::kWaitingForInput);
+  const auto loaded_message_tags = message_tags();
+  const auto loaded_message_geometry = message_geometry();
+  INFO("story message geometry: " << story_message_geometry[0] << ","
+                                   << story_message_geometry[1] << ","
+                                   << story_message_geometry[2] << ","
+                                   << story_message_geometry[3]);
+  INFO("loaded message geometry: " << loaded_message_geometry[0] << ","
+                                    << loaded_message_geometry[1] << ","
+                                    << loaded_message_geometry[2] << ","
+                                    << loaded_message_geometry[3]);
+  REQUIRE(loaded_message_tags == story_message_tags);
+  REQUIRE(loaded_message_geometry == story_message_geometry);
+  uint32_t difference_left = runtime.width();
+  uint32_t difference_top = runtime.height();
+  uint32_t difference_right = 0;
+  uint32_t difference_bottom = 0;
+  size_t different_pixels = 0;
+  const auto& loaded_frame = runtime.frame();
+  for (uint32_t y = 0; y < runtime.height(); ++y) {
+    for (uint32_t x = 0; x < runtime.width(); ++x) {
+      const size_t offset =
+          (static_cast<size_t>(y) * runtime.width() + x) * 4u;
+      if (std::memcmp(story_frame.data() + offset,
+                      loaded_frame.data() + offset, 4u) == 0) {
+        continue;
+      }
+      ++different_pixels;
+      difference_left = std::min(difference_left, x);
+      difference_top = std::min(difference_top, y);
+      difference_right = std::max(difference_right, x + 1u);
+      difference_bottom = std::max(difference_bottom, y + 1u);
+    }
+  }
+  INFO("loaded frame difference: pixels=" << different_pixels
+                                            << " bounds=" << difference_left
+                                            << "," << difference_top << "-"
+                                            << difference_right << ","
+                                            << difference_bottom);
+  REQUIRE(crop_hash(60.0, 400.0, runtime.width() - 120.0, 220.0) ==
+          story_text_hash);
+
+  // The Auto and Menu sprites overlap at Auto's first opaque pixel; click
+  // the verified center of Auto, matching the real host probe coordinate.
+  click("80.auto0.0", true);
+  run_until_wait("automode enabled");
+  INFO("Auto input: " << runtime.last_input_debug());
+  const auto auto_trace = runtime.command_trace();
+  std::string auto_trace_tail;
+  for (size_t index = auto_trace.size() > 40u ? auto_trace.size() - 40u : 0u;
+       index < auto_trace.size(); ++index) {
+    if (!auto_trace_tail.empty()) auto_trace_tail += " -> ";
+    auto_trace_tail += auto_trace[index];
+  }
+  INFO("Auto trace: " << auto_trace_tail);
+  std::string auto_stack;
+  for (const auto& frame : runtime.script_stack()) {
+    const auto file = frame.fields.find("file");
+    const auto label = frame.fields.find("label");
+    if (!auto_stack.empty()) auto_stack += " | ";
+    auto_stack += file != frame.fields.end() ? file->second.ToString() : "?";
+    auto_stack += "#" +
+                  (label != frame.fields.end() ? label->second.ToString() : "?");
+  }
+  INFO("Auto stack: " << auto_stack);
+  REQUIRE(runtime.script_state() != ScriptRunState::kError);
+  REQUIRE(runtime.last_error().empty());
+  REQUIRE(runtime.debug_variable("s.status.automode") == "1");
+  RuntimeTag disable_automode;
+  disable_automode.name = "exec";
+  disable_automode.attributes["command"] = Value("automode");
+  disable_automode.attributes["mode"] = Value("0");
+  REQUIRE(runtime.Execute(disable_automode, &inspected, &error));
+  run_until_wait("automode disabled");
+  REQUIRE(runtime.debug_variable("s.status.automode") == "0");
+
+  click("80.menu.0");
+  run_until_wait("right-click menu before home");
+  click("97.title.0");
+  run_until_wait("home confirmation");
+  REQUIRE(runtime.dialog_active());
+  REQUIRE_FALSE(logger.requests.empty());
+  REQUIRE(logger.requests.back().first == "dialog");
+  REQUIRE(logger.requests.back().second.find("yes_no=1") !=
+          std::string::npos);
+  REQUIRE(runtime.CompleteDialog(1, ""));
+  run_until_wait("home page");
+  const auto home_targets = runtime.click_targets();
+  REQUIRE(std::any_of(home_targets.begin(), home_targets.end(),
+                      [](const RuntimeUiTarget& candidate) {
+                        return candidate.id == "2.hajimekara.0";
+                      }));
+}
+
+TEST_CASE("宿星のガールフレンド starts past its manual without a white frame") {
+  const char* target =
+      std::getenv("AETHER_ARTEMIS_TEST_SHUKUSEI1_ROOT_PFS");
+  if (target == nullptr || target[0] == '\0') {
+    SKIP("Set AETHER_ARTEMIS_TEST_SHUKUSEI1_ROOT_PFS to run this fixture test");
+  }
+
+  const auto unique =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  TemporaryGame writable{
+      std::filesystem::temp_directory_path() /
+      ("aether-artemis-shukusei1-" + std::to_string(unique))};
+  ArtemisRuntime runtime;
+  runtime.SetWritablePath(writable.path);
+  REQUIRE(runtime.Open(std::filesystem::path(target).parent_path()));
+
+  const auto find_target = [&](const std::string& id)
+      -> std::optional<RuntimeUiTarget> {
+    const auto targets = runtime.click_targets();
+    const auto found = std::find_if(
+        targets.begin(), targets.end(),
+        [&](const RuntimeUiTarget& candidate) { return candidate.id == id; });
+    return found == targets.end() ? std::nullopt
+                                  : std::optional<RuntimeUiTarget>(*found);
+  };
+  const auto click_at = [&](double x, double y) {
+    RuntimeInput input;
+    input.pointer_id = 0;
+    input.x = x;
+    input.y = y;
+    input.button = 0;
+    input.type = RuntimeInputType::kPointerMove;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerDown;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+    input.type = RuntimeInputType::kPointerUp;
+    runtime.SendInput(input);
+    REQUIRE(runtime.Tick(16));
+  };
+  const auto click_target = [&](const RuntimeUiTarget& target) {
+    click_at(target.has_hit_point ? target.hit_x
+                                  : target.left + target.width * 0.5,
+             target.has_hit_point ? target.hit_y
+                                  : target.top + target.height * 0.5);
+  };
+  const auto tick_frame = [&] {
+    REQUIRE(runtime.Tick(16));
+    if (runtime.script_wait_reason() == "surface") {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+
+  // The distributor, Artemis, age-warning, and title-intro pages each keep a
+  // normal decide wait. Give every click enough frames to complete its fade,
+  // matching a real user's input rather than queueing edges into transitions.
+  for (size_t frame = 0; frame < 420; ++frame) tick_frame();
+  const std::vector<uint8_t> cover_before_first_click = runtime.frame();
+  click_at(runtime.width() * 0.5, runtime.height() * 0.5);
+  for (size_t frame = 0; frame < 300; ++frame) tick_frame();
+  // The next logo is authored into CLayerSet::GetNextWritable before its
+  // wait. It must not be visible until the following stage transition; the
+  // old surface-barrier path exposed it early, then flashed the preceding
+  // white stage when the user clicked.
+  REQUIRE(runtime.frame() != cover_before_first_click);
+  for (size_t page = 1; page < 5; ++page) {
+    click_at(runtime.width() * 0.5, runtime.height() * 0.5);
+    for (size_t frame = 0; frame < 300; ++frame) tick_frame();
+  }
+  REQUIRE(find_target("500.8.1.0").has_value());
+  size_t title_colorful_pixels = 0;
+  const auto& title_frame = runtime.frame();
+  for (size_t offset = 0; offset < title_frame.size(); offset += 4u) {
+    const uint8_t minimum = std::min(
+        title_frame[offset],
+        std::min(title_frame[offset + 1u], title_frame[offset + 2u]));
+    const uint8_t maximum = std::max(
+        title_frame[offset],
+        std::max(title_frame[offset + 1u], title_frame[offset + 2u]));
+    if (title_frame[offset + 3u] == 255u && maximum - minimum >= 32u) {
+      ++title_colorful_pixels;
+    }
+  }
+  REQUIRE(title_colorful_pixels >
+          static_cast<size_t>(runtime.width()) * runtime.height() / 10u);
+  click_target(*find_target("500.8.1.0"));
+  // START's fade is a native skippable stop; its next decide input completes
+  // that boundary and reveals the one-time controls manual.
+  for (size_t frame = 0; frame < 180; ++frame) tick_frame();
+  click_at(runtime.width() * 0.5, runtime.height() * 0.5);
+
+  const auto has_layer = [&](const std::string& id) {
+    const auto ids = runtime.layer_ids();
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+  };
+  for (size_t frame = 0;
+       frame < 600 &&
+       !(has_layer("900") &&
+         runtime.script_state() == ScriptRunState::kWaitingForInput &&
+         !runtime.transition_active());
+       ++frame) {
+    tick_frame();
+  }
+  REQUIRE(has_layer("900"));
+  REQUIRE(runtime.script_state() == ScriptRunState::kWaitingForInput);
+  click_at(runtime.width() * 0.5, runtime.height() * 0.5);
+
+  for (size_t frame = 0;
+       frame < 600 && !has_layer("1.0.0.0.1.5.1.10.0.0"); ++frame) {
+    tick_frame();
+  }
+  REQUIRE(has_layer("1.0.0.0.1.5.1.10.0.0"));
+
+  const auto require_nonwhite_frame = [&] {
+    size_t white_pixels = 0;
+    size_t opaque_pixels = 0;
+    const auto& frame = runtime.frame();
+    for (size_t offset = 0; offset < frame.size(); offset += 4u) {
+      if (frame[offset + 3u] != 255u) continue;
+      ++opaque_pixels;
+      if (frame[offset] == 255u && frame[offset + 1u] == 255u &&
+          frame[offset + 2u] == 255u) {
+        ++white_pixels;
+      }
+    }
+    REQUIRE(opaque_pixels == static_cast<size_t>(runtime.width()) *
+                                 runtime.height());
+    REQUIRE(white_pixels < opaque_pixels * 9u / 10u);
+  };
+  require_nonwhite_frame();
+
+  const std::string initial_file = runtime.debug_lua_variable("scr.ip.file");
+  const double initial_block =
+      std::strtod(runtime.debug_lua_variable("scr.ip.block").c_str(), nullptr);
+  const double initial_count =
+      std::strtod(runtime.debug_lua_variable("scr.ip.count").c_str(), nullptr);
+  for (size_t click = 0; click < 10; ++click) {
+    click_at(runtime.width() * 0.5, runtime.height() * 0.5);
+    for (size_t frame = 0; frame < 180; ++frame) tick_frame();
+    REQUIRE(runtime.script_state() != ScriptRunState::kError);
+    require_nonwhite_frame();
+  }
+  const std::string final_file = runtime.debug_lua_variable("scr.ip.file");
+  const double final_block =
+      std::strtod(runtime.debug_lua_variable("scr.ip.block").c_str(), nullptr);
+  const double final_count =
+      std::strtod(runtime.debug_lua_variable("scr.ip.count").c_str(), nullptr);
+  REQUIRE((final_file != initial_file || final_block != initial_block ||
+           final_count != initial_count));
 }
