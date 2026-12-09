@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "aetherartemis",
+  "version-string": "1.0.0",
+  "dependencies": [
+    {
+      "name": "boost-locale",
+      "default-features": false
+    },
+    "curl",
+    {
+      "name": "catch2",
+      "default-features": false,
+      "platform": "!android & !ios & !emscripten"
+    },
+    "ffmpeg",
+    "freetype",
+    "libjpeg-turbo",
+    "libpng",
+    "libvorbis",
+    "openal-soft",
+    "spdlog",
+    "zlib"
+  ]
+}

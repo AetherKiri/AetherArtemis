@@ -1,0 +1,2 @@
+third_party/lua/src/** -whitespace
+third_party/pluto/** -whitespace
