@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  VCPKG_ROOT: ${{ runner.temp }}/vcpkg
+  VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
+
+jobs:
+  runtime-tests:
+    name: Artemis Runtime Tests (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Build Tools
+        run: |
+          sudo apt-get -o Acquire::Retries=4 update
+          sudo apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
+            build-essential cmake curl git nasm ninja-build pkg-config tar unzip zip
+
+      - name: Restore vcpkg Binary Cache
+        uses: actions/cache@v5
+        with:
+          path: .vcpkg-cache
+          key: ${{ runner.os }}-aetherartemis-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            ${{ runner.os }}-aetherartemis-vcpkg-
+
+      - name: Bootstrap Pinned vcpkg
+        run: |
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout --detach 9eec002df1cd109f8f104cd966a763daf9751489
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+
+      - name: Configure Artemis Runtime Tests
+        run: |
+          cmake -S . -B out/ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="$GITHUB_WORKSPACE" \
+            -DAETHERARTEMIS_BUILD_TESTS=ON
+
+      - name: Build and Run Artemis Runtime Tests
+        run: |
+          cmake --build out/ci --parallel 2 --target aetherartemis-runtime-tests
+          ctest --test-dir out/ci --output-on-failure --no-tests=error --parallel 2

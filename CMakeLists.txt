@@ -166,7 +166,7 @@ function(aetherartemis_add_tests)
             "${_aetherartemis_root}/tests/standalone"
             "${CMAKE_BINARY_DIR}/packages/AetherArtemis/standalone-openal")
     endif()
-    find_package(Catch2 3 REQUIRED)
+    find_package(Catch2 3 CONFIG REQUIRED)
     find_package(Boost COMPONENTS locale REQUIRED NO_MODULE)
     find_package(CURL REQUIRED)
     find_package(Freetype REQUIRED)
