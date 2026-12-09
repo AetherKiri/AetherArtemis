@@ -45,6 +45,12 @@ if(UNIX)
     endif()
 endif()
 set_target_properties(aetherartemis_lua PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(ANDROID)
+    # Lua 5.1 stores string data past the first byte of its trailing member.
+    # Android's fortified strchr otherwise treats that byte as the whole string.
+    target_compile_options(aetherartemis_lua PRIVATE
+        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+endif()
 
 function(aetherartemis_extend_krkr2_runtime target_name)
     set(AETHERARTEMIS_SOURCE_ROOT
