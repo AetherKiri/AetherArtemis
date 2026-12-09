@@ -17,7 +17,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  VCPKG_ROOT: ${{ runner.temp }}/vcpkg
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
 
 jobs:
