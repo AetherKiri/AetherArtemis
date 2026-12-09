@@ -21,8 +21,8 @@ env:
 
 jobs:
   runtime-tests:
-    name: Artemis Runtime Tests (ubuntu-24.04)
-    runs-on: ubuntu-24.04
+    name: Artemis Runtime Tests (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 90
 
     steps:
