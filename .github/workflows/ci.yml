@@ -24,8 +24,6 @@ jobs:
     name: Artemis Runtime Tests (ubuntu-24.04)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      VCPKG_FORCE_SYSTEM_BINARIES: 1
 
     steps:
       - name: Checkout Repository
@@ -38,17 +36,6 @@ jobs:
           sudo apt-get -o Acquire::Retries=4 update
           sudo apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
             build-essential cmake curl git nasm ninja-build pkg-config tar unzip zip
-
-      - name: Set up CMake
-        run: |
-          cmake_version=3.31.6
-          cmake_archive="cmake-${cmake_version}-linux-x86_64.tar.gz"
-          curl --fail --location --retry 4 \
-            "https://github.com/Kitware/CMake/releases/download/v${cmake_version}/${cmake_archive}" \
-            --output "$RUNNER_TEMP/${cmake_archive}"
-          tar -xzf "$RUNNER_TEMP/${cmake_archive}" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/cmake-${cmake_version}-linux-x86_64/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/cmake-${cmake_version}-linux-x86_64/bin/cmake" --version
 
       - name: Restore vcpkg Binary Cache
         uses: actions/cache@v5
