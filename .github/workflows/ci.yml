@@ -51,6 +51,7 @@ jobs:
           git clone --filter=blob:none https://github.com/microsoft/vcpkg.git "$vcpkg_root"
           git -C "$vcpkg_root" checkout --detach 9eec002df1cd109f8f104cd966a763daf9751489
           "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
           echo "VCPKG_ROOT=$vcpkg_root" >> "$GITHUB_ENV"
 
       - name: Configure Artemis Runtime Tests
