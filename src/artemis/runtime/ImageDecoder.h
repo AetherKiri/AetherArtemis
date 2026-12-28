@@ -1,7 +1,7 @@
 #ifndef AETHERARTEMIS_RUNTIME_IMAGE_DECODER_H_
 #define AETHERARTEMIS_RUNTIME_IMAGE_DECODER_H_
 
-#include "RgbaAlphaBounds.h"
+#include <aether/RgbaAlphaBounds.h>
 #include <cstddef>
 #include <cstdint>
 #include <string>
