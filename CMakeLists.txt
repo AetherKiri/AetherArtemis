@@ -10,7 +10,6 @@ if(NOT TARGET aether_emote_bridge)
     add_subdirectory(include)
 endif()
 
-set(AETHERARTEMIS_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/src/artemis")
 if(NOT TARGET aetherartemis_lua)
     add_subdirectory(third_party/lua)
 endif()
@@ -64,8 +63,6 @@ function(aetherartemis_extend_krkr2_runtime target_name)
     target_include_directories("${target_name}" PRIVATE
         "${ARTEMIS_PUBLIC_ROOT}/abi/include"
         "${ARTEMIS_PUBLIC_ROOT}/abi/src"
-        "${ARTEMIS_PUBLIC_ROOT}/packages/AetherKrkr/core/visual/godot"
-        "${ARTEMIS_PUBLIC_ROOT}/packages/AetherKrkr/core/visual"
         "${AETHERARTEMIS_SOURCE_ROOT}/provider"
         "${AETHERARTEMIS_SOURCE_ROOT}/runtime"
         "${AETHERARTEMIS_SOURCE_ROOT}/script"
@@ -86,6 +83,17 @@ function(aetherartemis_extend_krkr2_runtime target_name)
     if(TARGET unofficial::brotli::brotlidec)
         target_link_libraries("${target_name}" PRIVATE
             unofficial::brotli::brotlidec)
+    endif()
+
+    # The host opts in by providing the GPU bridge ABI. A standalone
+    # provider can continue returning CPU frames without a bridge.
+    if(TARGET aether_krkr2_gpu_bridge)
+        target_link_libraries("${target_name}" PRIVATE aether_krkr2_gpu_bridge)
+        target_compile_definitions("${target_name}" PRIVATE
+            AETHERARTEMIS_GODOT_PRESENTATION=1)
+    else()
+        target_compile_definitions("${target_name}" PRIVATE
+            AETHERARTEMIS_GODOT_PRESENTATION=0)
     endif()
 
     if(TARGET aether_openal_device_follower)
