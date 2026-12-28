@@ -22,10 +22,9 @@
 #include <utility>
 #include <vector>
 
+#include "aether_lua51.h"
+
 extern "C" {
-#include "lauxlib.h"
-#include "lua.h"
-#include "lualib.h"
 #include "pluto.h"
 #include "zlib.h"
 }
