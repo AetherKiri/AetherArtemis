@@ -1,0 +1,3 @@
+add_library(aether_emote_bridge INTERFACE)
+target_include_directories(aether_emote_bridge INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(aether_emote_bridge INTERFACE cxx_std_17)

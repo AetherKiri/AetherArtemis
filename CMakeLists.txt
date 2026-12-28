@@ -6,6 +6,10 @@ include(CMakeParseArguments)
 
 option(AETHERARTEMIS_BUILD_TESTS "Build Artemis runtime tests" ${BUILD_TESTING})
 
+if(NOT TARGET aether_emote_bridge)
+    add_subdirectory(include)
+endif()
+
 set(AETHERARTEMIS_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/src/artemis")
 set(AETHERARTEMIS_LUA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua/src")
 set(AETHERARTEMIS_PLUTO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pluto")
@@ -110,7 +114,7 @@ function(aetherartemis_extend_krkr2_runtime target_name)
     target_compile_definitions("${target_name}" PRIVATE
         AETHERARTEMIS_RUNTIME=1)
     target_link_libraries("${target_name}" PRIVATE
-        aetherartemis_lua Boost::locale CURL::libcurl Freetype::Freetype
+        aether_emote_bridge aetherartemis_lua Boost::locale CURL::libcurl Freetype::Freetype
         JPEG::JPEG OpenAL::OpenAL PNG::PNG spdlog::spdlog
         Vorbis::vorbisfile ${FFMPEG_LIBRARIES})
     target_include_directories("${target_name}" PRIVATE ${FFMPEG_INCLUDE_DIRS})
@@ -211,7 +215,7 @@ function(aetherartemis_add_tests)
         "${AETHERARTEMIS_SOURCE_ROOT}/script"
         "${AETHERARTEMIS_SOURCE_ROOT}/storage")
     target_link_libraries(aetherartemis-runtime-tests PRIVATE
-        aetherartemis_lua Catch2::Catch2WithMain
+        aether_emote_bridge aetherartemis_lua Catch2::Catch2WithMain
         aether_openal_device_follower Boost::locale CURL::libcurl
         Freetype::Freetype JPEG::JPEG OpenAL::OpenAL PNG::PNG
         spdlog::spdlog Vorbis::vorbisfile ${FFMPEG_LIBRARIES})
