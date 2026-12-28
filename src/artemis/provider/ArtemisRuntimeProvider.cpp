@@ -1448,9 +1448,12 @@ engine_result_t GetGodotPresentationState(void* opaque,
   if (runtime == nullptr || out_state_flags == nullptr) {
     return ENGINE_RESULT_INVALID_ARGUMENT;
   }
-  *out_state_flags = runtime->godot_presentation_reset_pending
-      ? ENGINE_GODOT_PRESENTATION_STATE_RESET_HISTORY
-      : ENGINE_GODOT_PRESENTATION_STATE_NONE;
+  *out_state_flags = ENGINE_GODOT_PRESENTATION_STATE_NONE;
+#if AETHERARTEMIS_GODOT_PRESENTATION
+  if (runtime->godot_presentation_reset_pending) {
+    *out_state_flags = ENGINE_GODOT_PRESENTATION_STATE_RESET_HISTORY;
+  }
+#endif
   runtime->error.clear();
   return ENGINE_RESULT_OK;
 }
