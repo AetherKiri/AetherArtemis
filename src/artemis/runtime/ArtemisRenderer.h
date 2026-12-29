@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "ArtemisScriptEngine.h"
-#include "ArtemisEmoteBridge.h"
+#include <aether/EmoteBridge.h>
 #include "ArtemisTextRenderer.h"
 #include "ImageDecoder.h"
 

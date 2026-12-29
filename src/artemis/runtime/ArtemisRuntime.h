@@ -17,7 +17,7 @@
 #include <vector>
 
 #include "ArtemisAudioEngine.h"
-#include "ArtemisEmoteBridge.h"
+#include <aether/EmoteBridge.h>
 #include "ArtemisHttpClient.h"
 #include "ArtemisRenderer.h"
 #include "ArtemisScriptEngine.h"

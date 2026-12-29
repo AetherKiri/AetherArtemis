@@ -6,50 +6,12 @@ include(CMakeParseArguments)
 
 option(AETHERARTEMIS_BUILD_TESTS "Build Artemis runtime tests" ${BUILD_TESTING})
 
-set(AETHERARTEMIS_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/src/artemis")
-set(AETHERARTEMIS_LUA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua/src")
-set(AETHERARTEMIS_PLUTO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pluto")
-set(AETHERARTEMIS_SYMBOL_PREFIX
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua/artemis_lua_symbol_prefix.h")
-set(_artemis_lua_sources
-    lapi.c lauxlib.c lbaselib.c lcode.c ldblib.c ldebug.c ldo.c ldump.c
-    lfunc.c lgc.c linit.c liolib.c llex.c lmathlib.c lmem.c loadlib.c
-    lobject.c lopcodes.c loslib.c lparser.c lstate.c lstring.c lstrlib.c
-    ltable.c ltablib.c ltm.c lundump.c lvm.c lzio.c)
-list(TRANSFORM _artemis_lua_sources PREPEND "${AETHERARTEMIS_LUA_ROOT}/")
+if(NOT TARGET aether_emote_bridge)
+    add_subdirectory(include)
+endif()
 
-set(_aetherartemis_lua_library_type STATIC)
-if(IOS)
-    set(_aetherartemis_lua_library_type OBJECT)
-endif()
-add_library(aetherartemis_lua ${_aetherartemis_lua_library_type}
-    ${_artemis_lua_sources}
-    "${AETHERARTEMIS_PLUTO_ROOT}/pluto.c"
-    "${AETHERARTEMIS_PLUTO_ROOT}/pdep.c"
-    "${AETHERARTEMIS_PLUTO_ROOT}/lzio.c")
-target_include_directories(aetherartemis_lua PUBLIC
-    "${AETHERARTEMIS_LUA_ROOT}"
-    "${AETHERARTEMIS_PLUTO_ROOT}")
-if(MSVC)
-    target_compile_options(aetherartemis_lua PRIVATE
-        "/FI${AETHERARTEMIS_SYMBOL_PREFIX}")
-else()
-    target_compile_options(aetherartemis_lua PRIVATE
-        -include "${AETHERARTEMIS_SYMBOL_PREFIX}")
-endif()
-if(UNIX)
-    target_compile_definitions(aetherartemis_lua PRIVATE LUA_USE_POSIX)
-    target_link_libraries(aetherartemis_lua PUBLIC ${CMAKE_DL_LIBS})
-    if(NOT APPLE)
-        target_link_libraries(aetherartemis_lua PUBLIC m)
-    endif()
-endif()
-set_target_properties(aetherartemis_lua PROPERTIES POSITION_INDEPENDENT_CODE ON)
-if(ANDROID)
-    # Lua 5.1 stores string data past the first byte of its trailing member.
-    # Android's fortified strchr otherwise treats that byte as the whole string.
-    target_compile_options(aetherartemis_lua PRIVATE
-        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+if(NOT TARGET aetherartemis_lua)
+    add_subdirectory(third_party/lua)
 endif()
 
 function(aetherartemis_extend_krkr2_runtime target_name)
@@ -101,8 +63,6 @@ function(aetherartemis_extend_krkr2_runtime target_name)
     target_include_directories("${target_name}" PRIVATE
         "${ARTEMIS_PUBLIC_ROOT}/abi/include"
         "${ARTEMIS_PUBLIC_ROOT}/abi/src"
-        "${ARTEMIS_PUBLIC_ROOT}/packages/AetherKrkr/core/visual/godot"
-        "${ARTEMIS_PUBLIC_ROOT}/packages/AetherKrkr/core/visual"
         "${AETHERARTEMIS_SOURCE_ROOT}/provider"
         "${AETHERARTEMIS_SOURCE_ROOT}/runtime"
         "${AETHERARTEMIS_SOURCE_ROOT}/script"
@@ -110,7 +70,7 @@ function(aetherartemis_extend_krkr2_runtime target_name)
     target_compile_definitions("${target_name}" PRIVATE
         AETHERARTEMIS_RUNTIME=1)
     target_link_libraries("${target_name}" PRIVATE
-        aetherartemis_lua Boost::locale CURL::libcurl Freetype::Freetype
+        aether_emote_bridge aetherartemis_lua Boost::locale CURL::libcurl Freetype::Freetype
         JPEG::JPEG OpenAL::OpenAL PNG::PNG spdlog::spdlog
         Vorbis::vorbisfile ${FFMPEG_LIBRARIES})
     target_include_directories("${target_name}" PRIVATE ${FFMPEG_INCLUDE_DIRS})
@@ -123,6 +83,17 @@ function(aetherartemis_extend_krkr2_runtime target_name)
     if(TARGET unofficial::brotli::brotlidec)
         target_link_libraries("${target_name}" PRIVATE
             unofficial::brotli::brotlidec)
+    endif()
+
+    # The host opts in by providing the GPU bridge ABI. A standalone
+    # provider can continue returning CPU frames without a bridge.
+    if(TARGET aether_krkr2_gpu_bridge)
+        target_link_libraries("${target_name}" PRIVATE aether_krkr2_gpu_bridge)
+        target_compile_definitions("${target_name}" PRIVATE
+            AETHERARTEMIS_GODOT_PRESENTATION=1)
+    else()
+        target_compile_definitions("${target_name}" PRIVATE
+            AETHERARTEMIS_GODOT_PRESENTATION=0)
     endif()
 
     if(TARGET aether_openal_device_follower)
@@ -156,8 +127,6 @@ function(aetherartemis_add_tests)
     set(AETHERARTEMIS_SOURCE_ROOT
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/src/artemis")
     set(_aetherartemis_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
-    set(_aetherartemis_symbol_prefix
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/third_party/lua/artemis_lua_symbol_prefix.h")
     if(TARGET aetherartemis-runtime-tests)
         return()
     endif()
@@ -197,13 +166,6 @@ function(aetherartemis_add_tests)
         "${AETHERARTEMIS_SOURCE_ROOT}/storage/ArtemisVfs.cpp"
         "${AETHERARTEMIS_SOURCE_ROOT}/storage/PfArchive.cpp"
         "${AETHERARTEMIS_SOURCE_ROOT}/storage/Sha1.cpp")
-    if(MSVC)
-        target_compile_options(aetherartemis-runtime-tests PRIVATE
-            "/FI${_aetherartemis_symbol_prefix}")
-    else()
-        target_compile_options(aetherartemis-runtime-tests PRIVATE
-            -include "${_aetherartemis_symbol_prefix}")
-    endif()
     target_compile_features(aetherartemis-runtime-tests PRIVATE cxx_std_17)
     target_include_directories(aetherartemis-runtime-tests PRIVATE
         "${AETHERARTEMIS_SOURCE_ROOT}/provider"
@@ -211,7 +173,7 @@ function(aetherartemis_add_tests)
         "${AETHERARTEMIS_SOURCE_ROOT}/script"
         "${AETHERARTEMIS_SOURCE_ROOT}/storage")
     target_link_libraries(aetherartemis-runtime-tests PRIVATE
-        aetherartemis_lua Catch2::Catch2WithMain
+        aether_emote_bridge aetherartemis_lua Catch2::Catch2WithMain
         aether_openal_device_follower Boost::locale CURL::libcurl
         Freetype::Freetype JPEG::JPEG OpenAL::OpenAL PNG::PNG
         spdlog::spdlog Vorbis::vorbisfile ${FFMPEG_LIBRARIES})

@@ -37,12 +37,8 @@
 #include "ArtemisVfs.h"
 #include "engine_options.h"
 
-#if __has_include("GodotGpuBridge.h") && __has_include("ComplexRect.h")
-#include "ComplexRect.h"
-#include "GodotGpuBridge.h"
-#define AETHERARTEMIS_GODOT_PRESENTATION 1
-#else
-#define AETHERARTEMIS_GODOT_PRESENTATION 0
+#if AETHERARTEMIS_GODOT_PRESENTATION
+#include "engine_gpu_bridge.h"
 #endif
 
 namespace {
@@ -768,8 +764,8 @@ engine_result_t GetGodotNativeFrameTexture(
   const uint64_t source_output_texture =
       runtime->godot_source_textures[runtime->godot_source_slot];
   if (!recreate_source && !use_gpu_plan && source_needs_update) {
-    const tTVPRect logical_rect(0, 0, static_cast<tjs_int>(logical_width),
-                                static_cast<tjs_int>(logical_height));
+    const tTVPRect logical_rect(0, 0, static_cast<int32_t>(logical_width),
+                                static_cast<int32_t>(logical_height));
     if (!bridge->update_rgba(source_output_texture,
                              cpu_presentation_frame->data(),
                              logical_width * 4u,
@@ -786,8 +782,8 @@ engine_result_t GetGodotNativeFrameTexture(
     const auto submit_started = std::chrono::steady_clock::now();
     const uint64_t composition_generation =
         ++runtime->godot_composition_generation;
-    const tTVPRect logical_rect(0, 0, static_cast<tjs_int>(logical_width),
-                                static_cast<tjs_int>(logical_height));
+    const tTVPRect logical_rect(0, 0, static_cast<int32_t>(logical_width),
+                                static_cast<int32_t>(logical_height));
     if (!bridge->clear_rgba(source_output_texture, kCompositionClearArgb,
                             &logical_rect)) {
       return ENGINE_RESULT_NOT_SUPPORTED;
@@ -832,8 +828,8 @@ engine_result_t GetGodotNativeFrameTexture(
                    entry.cpu_texture_revision) {
           const auto upload_started = std::chrono::steady_clock::now();
           const tTVPRect update_rect(
-              0, 0, static_cast<tjs_int>(entry.cpu_image->width),
-              static_cast<tjs_int>(entry.cpu_image->height));
+              0, 0, static_cast<int32_t>(entry.cpu_image->width),
+              static_cast<int32_t>(entry.cpu_image->height));
           if (!bridge->update_rgba(
                   cached->second.texture, entry.cpu_image->pixels.data(),
                   entry.cpu_image->width * 4u, &update_rect)) {
@@ -914,8 +910,8 @@ engine_result_t GetGodotNativeFrameTexture(
     }
 
     if (recreate_surface || source_needs_update) {
-      const tTVPRect surface_rect(0, 0, static_cast<tjs_int>(surface_width),
-                                  static_cast<tjs_int>(surface_height));
+      const tTVPRect surface_rect(0, 0, static_cast<int32_t>(surface_width),
+                                  static_cast<int32_t>(surface_height));
       if (!bridge->clear_rgba(runtime->godot_surface_texture, 0xff000000u,
                               &surface_rect)) {
         return ENGINE_RESULT_NOT_SUPPORTED;
@@ -926,10 +922,10 @@ engine_result_t GetGodotNativeFrameTexture(
                   logical_width, logical_height, surface_width,
                   surface_height);
       const tTVPRect clip(
-          static_cast<tjs_int>(viewport.left),
-          static_cast<tjs_int>(viewport.top),
-          static_cast<tjs_int>(viewport.left + viewport.width),
-          static_cast<tjs_int>(viewport.top + viewport.height));
+          static_cast<int32_t>(viewport.left),
+          static_cast<int32_t>(viewport.top),
+          static_cast<int32_t>(viewport.left + viewport.width),
+          static_cast<int32_t>(viewport.top + viewport.height));
       const tTVPPointD destination[6] = {
           {static_cast<double>(viewport.left),
            static_cast<double>(viewport.top)},
@@ -1452,9 +1448,12 @@ engine_result_t GetGodotPresentationState(void* opaque,
   if (runtime == nullptr || out_state_flags == nullptr) {
     return ENGINE_RESULT_INVALID_ARGUMENT;
   }
-  *out_state_flags = runtime->godot_presentation_reset_pending
-      ? ENGINE_GODOT_PRESENTATION_STATE_RESET_HISTORY
-      : ENGINE_GODOT_PRESENTATION_STATE_NONE;
+  *out_state_flags = ENGINE_GODOT_PRESENTATION_STATE_NONE;
+#if AETHERARTEMIS_GODOT_PRESENTATION
+  if (runtime->godot_presentation_reset_pending) {
+    *out_state_flags = ENGINE_GODOT_PRESENTATION_STATE_RESET_HISTORY;
+  }
+#endif
   runtime->error.clear();
   return ENGINE_RESULT_OK;
 }
